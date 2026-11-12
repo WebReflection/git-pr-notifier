@@ -24,6 +24,7 @@ AI_PROVIDER=""
 AI_MODEL_ID=""
 AI_VARIANT=""
 AI_TIMEOUT=""
+AI_BIN=""  # optional Kilo CLI override; resolved after config.env is sourced
 AI_CONFIG="$SCRIPT_DIR/kilo-ai.json"
 
 # shellcheck disable=SC1091
@@ -65,6 +66,20 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 AI_MODEL="$AI_PROVIDER/$AI_MODEL_ID"
+
+# Which Kilo CLI runs the AI counter-check. Precedence: AI_BIN from
+# config.env > the first `kilo` on PATH (including ~/.bun/bin above) >
+# the published npm CLI via bunx. AI_BIN is expanded unquoted, so it is a
+# single executable path (or a command prefix like the bunx fallback) without
+# spaces. It must support the v1 CLI flags used below: `--version`,
+# `models <provider>`, and `run -m <provider/model> --variant <v> --auto
+# --format json --title <t> -f <file>`.
+if [ -z "${AI_BIN:-}" ]; then
+  AI_BIN="$(command -v kilo || true)"
+fi
+if [ -z "$AI_BIN" ]; then
+  AI_BIN="bunx @kilocode/cli"
+fi
 
 # notify <message> [url]: desktop notification. With terminal-notifier
 # installed and a url given, clicking the notification opens the url in the
@@ -439,19 +454,22 @@ while IFS= read -r pr; do
   elif [ ! -s "$ai_diff" ]; then
     log "PR #$number: diff is empty; skipping AI counter-check"
   else
-    if ! bunx @kilocode/cli --version >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
+    if ! $AI_BIN --version >/dev/null 2>&1; then
       ai_status="failed"
-      ai_reason="sanity check failed: bunx @kilocode/cli is not runnable"
-    elif ! bunx @kilocode/cli models "$AI_PROVIDER" 2>/dev/null | grep -qF "$AI_MODEL_ID"; then
+      ai_reason="sanity check failed: $AI_BIN is not runnable"
+    # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
+    elif ! $AI_BIN models "$AI_PROVIDER" 2>/dev/null | grep -qF "$AI_MODEL_ID"; then
       ai_status="failed"
-      ai_reason="sanity check failed: model $AI_MODEL_ID not resolvable via kilo models"
+      ai_reason="sanity check failed: model $AI_MODEL_ID not resolvable via $AI_BIN models"
     else
       [ -f "$AI_CONFIG" ] || printf '%s\n' \
         '{"$schema":"https://app.kilo.ai/config.json","sandbox":{"enabled":false}}' > "$AI_CONFIG"
       pr_title="$(jq -r '.title // ""' <<<"$detail")"
       ai_prompt="Counter-verify pull request #${number} titled \"${pr_title}\" in repository ${REPO}. The complete PR diff is attached to this message. Verify that the changes are sound and check for anything problematic or overlooked: bugs, security issues, broken functionality, regressions, missing edge cases, unintended behavior changes. Ignore pure style preferences. If the changes are sound and nothing is problematic or overlooked, reply with a single line containing exactly: OK. Otherwise reply with ISSUES on the first line, followed by a concise markdown summary of each real problem with a file/line reference. You may run read-only commands such as gh pr view or gh api for extra context if needed."
-      log "PR #$number: running AI counter-check with $AI_MODEL (reasoning: $AI_VARIANT)"
-      with_timeout "$AI_TIMEOUT" env KILO_CONFIG="$AI_CONFIG" bunx @kilocode/cli run \
+      log "PR #$number: running AI counter-check with $AI_MODEL via $AI_BIN (reasoning: $AI_VARIANT)"
+      # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
+      with_timeout "$AI_TIMEOUT" env KILO_CONFIG="$AI_CONFIG" $AI_BIN run \
         "$ai_prompt" \
         -m "$AI_MODEL" --variant "$AI_VARIANT" --auto --format json \
         --title "PR #${number} counter-check" \
@@ -513,7 +531,7 @@ while IFS= read -r pr; do
         echo
         echo "_This is an AI/tooling failure, **not** a verdict on the PR. Bot check \`$BOT_CHECK_NAME\`: SUCCESS. Scanned: $(now_iso)._"
         echo
-        echo "- Model: \`$AI_MODEL\` (reasoning: $AI_VARIANT)"
+        echo "- Model: \`$AI_MODEL\` via \`$AI_BIN\` (reasoning: $AI_VARIANT)"
         echo "- Reason: $ai_reason"
         if [ -n "$ai_detail" ]; then
           echo "- Last CLI output:"
