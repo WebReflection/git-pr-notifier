@@ -12,9 +12,6 @@ cp "$ROOT/check_prs.sh" "$TEST_ROOT/check_prs.sh"
 
 HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 OTHER_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-CLEAN_BODY=$'<!-- kilo-review -->\n**Status:** No Issues Found | **Recommendation:** Merge'
-WARNING_BODY=$'<!-- kilo-review -->\n**Status:** 1 Issue Found | **Recommendation:** Address before merge\n| Severity | Count |\n| WARNING | 1 |\n| SUGGESTION | 0 |'
-SUGGESTION_BODY=$'<!-- kilo-review -->\n**Status:** 1 Issue Found | **Recommendation:** Address before merge\n| Severity | Count |\n| WARNING | 0 |\n| SUGGESTION | 1 |'
 TOTAL=0
 FAILED=0
 
@@ -44,7 +41,7 @@ mock_response() {
 }
 
 gh() {
-  local endpoint="" paginated=0 canonical_bot=0 owner=0 name=0 number=0 arg
+  local endpoint="" paginated=0 arg
   case "${1:-} ${2:-}" in
     'pr view')
       if [ "$#" -ne 7 ] || [ "$3" != 17 ] || [ "$4" != -R ] ||
@@ -52,7 +49,14 @@ gh() {
         mock_reject gh "$@"
         return 97
       fi
-      mock_response detail
+      if [ "$7" = "headRefOid,isDraft,statusCheckRollup,mergeable,mergeStateStatus,state,reviewDecision" ]; then
+        mock_response recheck
+      elif [ "$7" = "headRefOid,title,isDraft,statusCheckRollup,reviews,mergeable,mergeStateStatus,files,state,reviewDecision" ]; then
+        mock_response detail
+      else
+        mock_reject gh "$@"
+        return 97
+      fi
       ;;
     'pr diff')
       if [ "$#" -ne 5 ] || [ "$3" != 17 ] || [ "$4" != -R ] || [ "$5" != example/project ]; then
@@ -61,17 +65,15 @@ gh() {
       fi
       printf '%s:before:diff\n' "$TEST_CYCLE" >> "$TEST_CASE_DIR/calls.log"
       : > "$TEST_CASE_DIR/diff-fetched"
-      # Empty diff: there is deliberately no model invocation in any test.
+      if [ -f "$TEST_CASE_DIR/fixtures/before/diff.patch" ]; then
+        command cat "$TEST_CASE_DIR/fixtures/before/diff.patch"
+      fi
       ;;
     api\ *)
       for arg in "$@"; do
         case "$arg" in
           --paginate) paginated=1 ;;
           rate_limit|graphql|repos/*) endpoint="$arg" ;;
-          'bot=review-bot[bot]') canonical_bot=1 ;;
-          owner=example) owner=1 ;;
-          name=project) name=1 ;;
-          number=17) number=1 ;;
         esac
       done
       case "$endpoint" in
@@ -80,23 +82,7 @@ gh() {
           [ "$paginated" = 1 ] || { mock_reject gh "$@"; return 97; }
           mock_response pulls
           ;;
-        repos/example/project/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs)
-          [ "$paginated" = 1 ] || { mock_reject gh "$@"; return 97; }
-          mock_response checks
-          ;;
-        'repos/example/project/issues/17/comments?per_page=100')
-          [ "$paginated" = 1 ] || { mock_reject gh "$@"; return 97; }
-          mock_response comments
-          ;;
-        graphql)
-          # GraphQL author: needs the canonical suffix, unlike returned logins.
-          if [ "$paginated" != 1 ] || [ "$canonical_bot" != 1 ] ||
-              [ "$owner" != 1 ] || [ "$name" != 1 ] || [ "$number" != 1 ]; then
-            mock_reject gh "$@"
-            return 97
-          fi
-          mock_response graphql
-          ;;
+        # Bot check-runs, issue comments, and GraphQL endpoints must never be called.
         *) mock_reject gh "$@" ;;
       esac
       ;;
@@ -121,6 +107,7 @@ start_case() {
   TOTAL=$((TOTAL + 1))
   CASE_NAME="$1"
   CASE_FAILED=0
+  ALLOW_AI_CONFIG=0
   CYCLE=0
   CASE_DIR="$TEST_ROOT/$TOTAL"
   WORKER="$CASE_DIR/worker"
@@ -135,23 +122,16 @@ start_case() {
   : > "$CASE_DIR/calls.log"
   jq -n '[{number: 17, user: {login: "alice"}, draft: false}]' > "$CASE_DIR/fixtures/before/pulls.json"
   jq -n --arg head "$HEAD" '{
-    headRefOid: $head, title: "Synthetic PR", state: "OPEN", reviewDecision: "REVIEW_REQUIRED",
-    mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", files: [], reviews: [],
-    statusCheckRollup: [{name: "Review Bot", status: "COMPLETED", conclusion: "SUCCESS"}]
+    headRefOid: $head, title: "Synthetic PR", isDraft: false, state: "OPEN",
+    reviewDecision: "REVIEW_REQUIRED", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+    files: [], reviews: [],
+    statusCheckRollup: [{__typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS"}]
   }' > "$CASE_DIR/fixtures/before/detail.json"
-  jq -n --arg head "$HEAD" '{check_runs: [{
-    id: 101, name: "Review Bot", head_sha: $head, status: "completed", conclusion: "success",
-    app: {id: 42, slug: "review-bot"}, completed_at: "2026-10-16T12:00:00Z",
-    output: {annotations_count: 0}, details_url: "https://github.com/example/project/actions/runs/101"
-  }]}' > "$CASE_DIR/fixtures/before/checks.json"
-  jq -n --arg body "$CLEAN_BODY" '[{
-    id: 201, user: {login: "review-bot[bot]", type: "Bot"}, performed_via_github_app: {id: 42},
-    body: $body, updated_at: "2026-10-16T12:00:01Z"
-  }]' > "$CASE_DIR/fixtures/before/comments.json"
-  jq -n --arg head "$HEAD" '{data: {repository: {pullRequest: {
-    headRefOid: $head, state: "OPEN", isDraft: false, reviewDecision: "REVIEW_REQUIRED",
-    reviews: {nodes: []}, reviewThreads: {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}}
-  }}}}' > "$CASE_DIR/fixtures/before/graphql.json"
+  jq -n --arg head "$HEAD" '{
+    headRefOid: $head, isDraft: false, state: "OPEN",
+    reviewDecision: "REVIEW_REQUIRED", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+    statusCheckRollup: [{__typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS"}]
+  }' > "$CASE_DIR/fixtures/after/recheck.json"
 }
 
 edit_fixture() {
@@ -160,21 +140,6 @@ edit_fixture() {
   file="$CASE_DIR/fixtures/$phase/$kind.json"
   [ -f "$file" ] || cp "$CASE_DIR/fixtures/before/$kind.json" "$file"
   jq "$@" "$filter" "$file" > "$file.tmp"
-  mv "$file.tmp" "$file"
-}
-
-edit_pr() {
-  local phase="$1" filter="$2"
-  shift 2
-  edit_fixture "$phase" graphql ".data.repository.pullRequest |= ($filter)" "$@"
-}
-
-paginate_fixture() {
-  local kind="$1" first="$2" second="$3" file
-  file="$CASE_DIR/fixtures/before/$kind.json"
-  # gh --paginate emits separate response documents, not one merged response.
-  jq -c "$first" "$file" > "$file.tmp"
-  jq -c "$second" "$file" >> "$file.tmp"
   mv "$file.tmp" "$file"
 }
 
@@ -209,21 +174,34 @@ assert_calls() {
 
 assert_common() {
   [ "$WORKER_RC" = 0 ] || fail "worker exit was $WORKER_RC, expected 0"
-  [ ! -s "$CASE_DIR/forbidden.log" ] || fail 'an unknown gh, model, or other forbidden call occurred'
+  [ ! -s "$CASE_DIR/forbidden.log" ] || fail 'an unknown gh, bot API, model, or other forbidden call occurred'
   [ ! -e "$WORKER/state/locks/.check.lock" ] || fail 'worker lock was not cleaned up'
-  [ ! -e "$WORKER/PR17.md" ] || fail 'unexpected generated findings report'
-  [ ! -e "$WORKER/kilo-ai.json" ] || fail 'unexpected AI configuration generation'
+  if [ "$ALLOW_AI_CONFIG" = 0 ]; then
+    [ ! -e "$WORKER/kilo-ai.json" ] || fail 'unexpected AI configuration generation'
+  fi
   assert_json 'retry budget must remain empty' '. == {}' "$WORKER/state/retries.json"
 }
 
 assert_blocked() {
   assert_common
+  [ ! -e "$WORKER/PR17.md" ] || fail 'unexpected generated findings report'
   assert_json 'blocked PR must not be recorded or permanently ignored' '. == {}' "$WORKER/state/parsed_prs.json"
   assert_json 'blocked PR must produce no notification of any kind' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
 }
 
+assert_ignored() {
+  assert_common
+  [ ! -e "$WORKER/PR17.md" ] || fail 'unexpected generated findings report'
+  assert_json 'PR must be recorded ignored' '
+    keys == ["17"] and .["17"].author == "alice" and .["17"].decision == "ignored"
+    and .["17"].findings_file == null and .["17"].retries == 0
+  ' "$WORKER/state/parsed_prs.json"
+  assert_json 'ignored PR must produce no notification' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
+}
+
 assert_ready() {
   assert_common
+  [ ! -e "$WORKER/PR17.md" ] || fail 'unexpected generated findings report'
   assert_json 'clean PR must be recorded ready without findings or retries' '
     keys == ["17"] and .["17"].author == "alice" and .["17"].decision == "ready"
     and .["17"].findings_file == null and .["17"].retries == 0
@@ -236,14 +214,6 @@ assert_ready() {
   ' "$CASE_DIR/notifications.jsonl" -s
 }
 
-assert_clean_gate_rechecked() {
-  assert_calls before diff 1
-  for kind in checks comments graphql; do
-    assert_calls before "$kind" 1
-    assert_calls after "$kind" 1
-  done
-}
-
 finish_case() {
   if [ "$CASE_FAILED" = 0 ]; then
     printf 'ok %s - %s\n' "$TOTAL" "$CASE_NAME"
@@ -251,212 +221,524 @@ finish_case() {
     FAILED=$((FAILED + 1))
     printf 'not ok %s - %s\n' "$TOTAL" "$CASE_NAME"
     for diagnostic in "$CASE_DIR"/worker.*.log "$CASE_DIR/forbidden.log" "$CASE_DIR/notifications.jsonl" \
-        "$WORKER/state/parsed_prs.json" "$WORKER/state/retries.json"; do
+        "$WORKER/state/parsed_prs.json" "$WORKER/state/retries.json" "$WORKER/PR17.md"; do
       [ ! -f "$diagnostic" ] || { printf '  %s\n' "${diagnostic#"$CASE_DIR"/}"; command cat "$diagnostic"; }
     done
   fi
 }
 
+# --- Blocked before diff/AI: missing/pending/failing CI, conflicts, unknown mergeability, draft, API error ---
 for scenario in \
-    no-check newest-queued newest-in-progress failed-check skipped-check annotations wrong-head \
-    missing-summary stale-summary foreign-summary-author foreign-summary-app human-summary unmarked-summary \
-    unknown-summary history-only-clean-summary warning-summary suggestion-summary \
-    clean-status-current-warning clean-status-current-suggestion latest-summary-reports-findings \
-    commented-review-body changes-requested pending-review unresolved-bot-thread outdated-bot-thread \
-    bot-reply-in-human-thread incomplete-thread-comments incomplete-thread-pages \
-    checks-second-page-blocker comments-second-page-blocker threads-second-page-blocker \
-    checks-api-failure comments-api-failure graphql-api-failure graphql-errors graphql-errors-only \
-    graphql-empty-response graphql-second-page-errors; do
+    no-checks null-checks only-skipped-and-neutral only-ignored-bot-check \
+    ci-queued ci-in-progress ci-pending ci-requested ci-waiting \
+    ci-failure ci-timed-out ci-action-required ci-cancelled ci-startup-failure ci-stale \
+    ci-completed-null-conclusion ci-unknown-entry \
+    status-context-pending status-context-expected status-context-failure status-context-error \
+    merge-conflicting-dirty merge-conflicting-only merge-dirty-only \
+    merge-unknown merge-state-unknown merge-state-draft merge-state-empty \
+    draft-in-detail missing-head-commit detail-api-failure detail-empty-response; do
   start_case "$scenario"
   case "$scenario" in
-    no-check) edit_fixture before checks '.check_runs = []' ;;
-    newest-queued)
-      edit_fixture before checks '.check_runs = [(.check_runs[0] | .id = 102 | .status = "queued" | .conclusion = null | .completed_at = null), .check_runs[0]]'
+    no-checks) edit_fixture before detail '.statusCheckRollup = []' ;;
+    null-checks) edit_fixture before detail '.statusCheckRollup = null' ;;
+    only-skipped-and-neutral)
+      edit_fixture before detail '.statusCheckRollup = [
+        {__typename: "CheckRun", name: "optional", status: "COMPLETED", conclusion: "SKIPPED"},
+        {__typename: "CheckRun", name: "CodeQL", status: "COMPLETED", conclusion: "NEUTRAL"}
+      ]'
       ;;
-    newest-in-progress)
-      edit_fixture before checks '.check_runs += [(.check_runs[0] | .id = 102 | .status = "in_progress" | .conclusion = null | .completed_at = null)]'
+    only-ignored-bot-check)
+      edit_fixture before detail '.statusCheckRollup = [
+        {__typename: "CheckRun", name: "Review Bot", status: "COMPLETED", conclusion: "SUCCESS"}
+      ]'
       ;;
-    failed-check) edit_fixture before checks '.check_runs[0].conclusion = "failure"' ;;
-    skipped-check) edit_fixture before checks '.check_runs[0].conclusion = "skipped"' ;;
-    annotations) edit_fixture before checks '.check_runs[0].output.annotations_count = 1' ;;
-    wrong-head) edit_fixture before checks '.check_runs[0].head_sha = $head' --arg head "$OTHER_HEAD" ;;
-    missing-summary) edit_fixture before comments '. = []' ;;
-    stale-summary) edit_fixture before comments '.[0].updated_at = "2026-10-16T11:59:59Z"' ;;
-    foreign-summary-author) edit_fixture before comments '.[0].user.login = "other-bot[bot]"' ;;
-    foreign-summary-app) edit_fixture before comments '.[0].performed_via_github_app.id = 99' ;;
-    human-summary) edit_fixture before comments '.[0].user.type = "User"' ;;
-    unmarked-summary) edit_fixture before comments '.[0].body = "**Status:** No Issues Found | **Recommendation:** Merge"' ;;
-    unknown-summary)
-      edit_fixture before comments '.[0].body = "<!-- kilo-review -->\n**Status:** Unknown | **Recommendation:** Unknown"'
+    ci-queued)
+      edit_fixture before detail '.statusCheckRollup += [{name: "lint", status: "QUEUED", conclusion: null}]'
       ;;
-    history-only-clean-summary)
-      edit_fixture before comments '.[0].body = "<!-- kilo-review -->\nReview in progress.\n<!-- kilo-review-history -->\n**Status:** No Issues Found | **Recommendation:** Merge"'
+    ci-in-progress)
+      edit_fixture before detail '.statusCheckRollup += [{name: "lint", status: "IN_PROGRESS", conclusion: null}]'
       ;;
-    warning-summary) edit_fixture before comments '.[0].body = $body' --arg body "$WARNING_BODY" ;;
-    suggestion-summary) edit_fixture before comments '.[0].body = $body' --arg body "$SUGGESTION_BODY" ;;
-    clean-status-current-warning)
-      edit_fixture before comments '.[0].body += "\n| Severity | Count |\n| --- | --- |\n| WARNING | 1 |\n| SUGGESTION | 0 |"'
+    ci-pending)
+      edit_fixture before detail '.statusCheckRollup += [{name: "lint", status: "PENDING", conclusion: null}]'
       ;;
-    clean-status-current-suggestion)
-      edit_fixture before comments '.[0].body += "\n| Severity | Count |\n| --- | --- |\n| WARNING | 0 |\n| SUGGESTION | 1 |"'
+    ci-requested)
+      edit_fixture before detail '.statusCheckRollup += [{name: "lint", status: "REQUESTED", conclusion: null}]'
       ;;
-    latest-summary-reports-findings)
-      edit_fixture before comments '. += [(.[0] | .id = 202 | .updated_at = "2026-10-16T12:00:02Z" | .body = $body)]' --arg body "$WARNING_BODY"
+    ci-waiting)
+      edit_fixture before detail '.statusCheckRollup += [{name: "lint", status: "WAITING", conclusion: null}]'
       ;;
-    commented-review-body)
-      edit_pr before '.reviews.nodes = [{state: "COMMENTED", body: "**[WARNING]:** Synthetic feedback", commit: {oid: .headRefOid}}]'
+    ci-failure)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "FAILURE"}]'
       ;;
-    changes-requested)
-      edit_pr before '.reviews.nodes = [{state: "CHANGES_REQUESTED", body: "", commit: {oid: .headRefOid}}]'
+    ci-timed-out)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "TIMED_OUT"}]'
       ;;
-    pending-review)
-      edit_pr before '.reviews.nodes = [{state: "PENDING", body: "", commit: {oid: .headRefOid}}]'
+    ci-action-required)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "ACTION_REQUIRED"}]'
       ;;
-    unresolved-bot-thread|outdated-bot-thread)
-      edit_pr before '.reviewThreads.nodes = [{isResolved: false, isOutdated: $outdated,
-        comments: {nodes: [{author: {login: "review-bot[bot]"}}], pageInfo: {hasNextPage: false}}}]' \
-        --argjson outdated "$([ "$scenario" != outdated-bot-thread ] && printf false || printf true)"
+    ci-cancelled)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "CANCELLED"}]'
       ;;
-    bot-reply-in-human-thread)
-      edit_pr before '.reviewThreads.nodes = [{isResolved: false, comments: {
-        nodes: [{author: {login: "bob"}}, {author: {login: "review-bot"}}], pageInfo: {hasNextPage: false}}}]'
+    ci-startup-failure)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "STARTUP_FAILURE"}]'
       ;;
-    incomplete-thread-comments)
-      edit_pr before '.reviewThreads.nodes = [{isResolved: false, comments: {
-        nodes: [{author: {login: "bob"}}], pageInfo: {hasNextPage: true}}}]'
+    ci-stale)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "STALE"}]'
       ;;
-    incomplete-thread-pages) edit_pr before '.reviewThreads.pageInfo = {hasNextPage: true, endCursor: "next"}' ;;
-    checks-second-page-blocker)
-      paginate_fixture checks '.' '.check_runs[0] |= (.id = 102 | .status = "queued" | .conclusion = null | .completed_at = null)'
+    ci-completed-null-conclusion)
+      edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: null}]'
       ;;
-    comments-second-page-blocker)
-      edit_fixture before comments '.[0].body = $body' --arg body "$WARNING_BODY"
-      paginate_fixture comments 'map(.body = "<!-- kilo-review -->\n**Status:** No Issues Found | **Recommendation:** Merge")' \
-        'map(.id = 202 | .updated_at = "2026-10-16T12:00:02Z")'
+    ci-unknown-entry)
+      edit_fixture before detail '.statusCheckRollup += [{}]'
       ;;
-    threads-second-page-blocker)
-      paginate_fixture graphql '.data.repository.pullRequest.reviewThreads.pageInfo = {hasNextPage: true, endCursor: "next"}' \
-        '.data.repository.pullRequest.reviewThreads.nodes = [{isResolved: false, comments: {
-          nodes: [{author: {login: "review-bot"}}], pageInfo: {hasNextPage: false}}}]'
+    status-context-pending)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "StatusContext", context: "ci/build", state: "PENDING"}]'
       ;;
-    checks-api-failure) : > "$CASE_DIR/fixtures/before/checks.fail" ;;
-    comments-api-failure) : > "$CASE_DIR/fixtures/before/comments.fail" ;;
-    graphql-api-failure) : > "$CASE_DIR/fixtures/before/graphql.fail" ;;
-    graphql-errors) edit_fixture before graphql '.errors = [{message: "Synthetic GraphQL failure"}]' ;;
-    graphql-errors-only) edit_fixture before graphql '. = {data: null, errors: [{message: "Synthetic GraphQL failure"}]}' ;;
-    graphql-empty-response) : > "$CASE_DIR/fixtures/before/graphql.json" ;;
-    graphql-second-page-errors)
-      paginate_fixture graphql '.data.repository.pullRequest.reviewThreads.pageInfo = {hasNextPage: true, endCursor: "next"}' \
-        '.errors = [{message: "Synthetic second-page failure"}]'
+    status-context-expected)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "StatusContext", context: "ci/build", state: "EXPECTED"}]'
       ;;
+    status-context-failure)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "StatusContext", context: "ci/build", state: "FAILURE"}]'
+      ;;
+    status-context-error)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "StatusContext", context: "ci/build", state: "ERROR"}]'
+      ;;
+    merge-conflicting-dirty)
+      edit_fixture before detail '.mergeable = "CONFLICTING" | .mergeStateStatus = "DIRTY"'
+      ;;
+    merge-conflicting-only)
+      edit_fixture before detail '.mergeable = "CONFLICTING" | .mergeStateStatus = "CLEAN"'
+      ;;
+    merge-dirty-only)
+      edit_fixture before detail '.mergeable = "MERGEABLE" | .mergeStateStatus = "DIRTY"'
+      ;;
+    merge-unknown)
+      edit_fixture before detail '.mergeable = "UNKNOWN" | .mergeStateStatus = "CLEAN"'
+      ;;
+    merge-state-unknown)
+      edit_fixture before detail '.mergeable = "MERGEABLE" | .mergeStateStatus = "UNKNOWN"'
+      ;;
+    merge-state-draft)
+      edit_fixture before detail '.mergeable = "MERGEABLE" | .mergeStateStatus = "DRAFT"'
+      ;;
+    merge-state-empty)
+      edit_fixture before detail '.mergeable = "MERGEABLE" | .mergeStateStatus = ""'
+      ;;
+    draft-in-detail) edit_fixture before detail '.isDraft = true' ;;
+    missing-head-commit) edit_fixture before detail '.headRefOid = ""' ;;
+    detail-api-failure) : > "$CASE_DIR/fixtures/before/detail.fail" ;;
+    detail-empty-response) : > "$CASE_DIR/fixtures/before/detail.json" ;;
   esac
   run_worker
   assert_blocked
-  assert_calls before checks 1
+  assert_calls before detail 1
   assert_calls before diff 0
   finish_case
 done
 
-for scenario in clean-without-bot-review clean-with-historical-findings empty-commented-review resolved-bot-threads unrelated-human-threads \
-    checks-paginated-clean comments-paginated-clean threads-paginated-clean; do
+# Draft PRs in the open pulls list are skipped without calling detail or diff.
+start_case draft-pr-skipped
+edit_fixture before pulls '.[0].draft = true'
+run_worker
+assert_blocked
+assert_calls before detail 0
+assert_calls before diff 0
+finish_case
+
+# --- Ready: at least one passed CI check, no failures/pending, no conflicts ---
+for scenario in \
+    ci-passed-clean ci-passed-blocked-by-review ci-passed-behind ci-passed-has-hooks ci-passed-unstable \
+    ci-passed-with-skipped-and-neutral status-context-success \
+    bot-check-failed-ignored bot-check-pending-ignored bot-check-name-unset; do
   start_case "$scenario"
   case "$scenario" in
-    clean-with-historical-findings)
-      edit_fixture before comments '.[0].body += "\n<!-- kilo-review-history -->\n**Status:** 1 Issue Found | **Recommendation:** Address before merge\n| WARNING | 1 |\n| SUGGESTION | 1 |"'
+    ci-passed-clean) ;;
+    ci-passed-blocked-by-review)
+      edit_fixture before detail '.mergeStateStatus = "BLOCKED"'
+      edit_fixture after recheck '.mergeStateStatus = "BLOCKED"'
       ;;
-    empty-commented-review)
-      edit_pr before '.reviews.nodes = [{state: "COMMENTED", body: " \n", commit: {oid: .headRefOid}}]'
+    ci-passed-behind)
+      edit_fixture before detail '.mergeStateStatus = "BEHIND"'
+      edit_fixture after recheck '.mergeStateStatus = "BEHIND"'
       ;;
-    resolved-bot-threads)
-      edit_pr before '.reviewThreads.nodes = [{isResolved: true, comments: {
-        nodes: [{author: {login: "review-bot"}}], pageInfo: {hasNextPage: false}}}]'
+    ci-passed-has-hooks)
+      edit_fixture before detail '.mergeStateStatus = "HAS_HOOKS"'
+      edit_fixture after recheck '.mergeStateStatus = "HAS_HOOKS"'
       ;;
-    unrelated-human-threads)
-      edit_pr before '.reviewThreads.nodes = [{isResolved: false, comments: {
-        nodes: [{author: {login: "bob"}}], pageInfo: {hasNextPage: false}}}]'
+    ci-passed-unstable)
+      edit_fixture before detail '.mergeStateStatus = "UNSTABLE"'
+      edit_fixture after recheck '.mergeStateStatus = "UNSTABLE"'
       ;;
-    checks-paginated-clean)
-      paginate_fixture checks '.check_runs[0].id = 102' '.check_runs[0].conclusion = "failure"'
+    ci-passed-with-skipped-and-neutral)
+      edit_fixture before detail '.statusCheckRollup += [
+        {__typename: "CheckRun", name: "Proof", status: "COMPLETED", conclusion: "SKIPPED"},
+        {__typename: "CheckRun", name: "CodeQL", status: "COMPLETED", conclusion: "NEUTRAL"}
+      ]'
+      edit_fixture after recheck '.statusCheckRollup += [
+        {__typename: "CheckRun", name: "Proof", status: "COMPLETED", conclusion: "SKIPPED"},
+        {__typename: "CheckRun", name: "CodeQL", status: "COMPLETED", conclusion: "NEUTRAL"}
+      ]'
       ;;
-    comments-paginated-clean) paginate_fixture comments '[]' '.' ;;
-    threads-paginated-clean)
-      paginate_fixture graphql '.data.repository.pullRequest.reviewThreads.pageInfo = {hasNextPage: true, endCursor: "next"}' \
-        '.data.repository.pullRequest.reviewThreads.nodes = [{isResolved: true, comments: {
-          nodes: [{author: {login: "review-bot"}}], pageInfo: {hasNextPage: false}}}]'
+    status-context-success)
+      edit_fixture before detail '.statusCheckRollup = [{__typename: "StatusContext", context: "ci/build", state: "SUCCESS"}]'
+      edit_fixture after recheck '.statusCheckRollup = [{__typename: "StatusContext", context: "ci/build", state: "SUCCESS"}]'
+      ;;
+    bot-check-failed-ignored)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "CheckRun", name: "Review Bot", status: "COMPLETED", conclusion: "FAILURE"}]'
+      edit_fixture after recheck '.statusCheckRollup += [{__typename: "CheckRun", name: "Review Bot", status: "COMPLETED", conclusion: "FAILURE"}]'
+      ;;
+    bot-check-pending-ignored)
+      edit_fixture before detail '.statusCheckRollup += [{__typename: "CheckRun", name: "Review Bot", status: "IN_PROGRESS", conclusion: null}]'
+      edit_fixture after recheck '.statusCheckRollup += [{__typename: "CheckRun", name: "Review Bot", status: "IN_PROGRESS", conclusion: null}]'
+      ;;
+    bot-check-name-unset)
+      printf '%s\n' \
+        'REPO="example/project"' 'AUTHORS="alice"' \
+        'RETRY_LIMIT=1' 'SOUND="default"' 'AI_PROVIDER="test-provider"' \
+        'AI_MODEL_ID="test-model"' 'AI_VARIANT="test"' 'AI_TIMEOUT=1' > "$WORKER/config.env"
       ;;
   esac
   run_worker
   assert_ready
-  assert_clean_gate_rechecked
+  assert_calls before detail 1
+  assert_calls before diff 1
+  assert_calls after recheck 1
   finish_case
 done
 
-for scenario in head-changes-after-diff check-pending-after-diff review-pending-after-diff \
-    changes-requested-after-diff commented-feedback-after-diff summary-warning-after-diff \
-    inline-feedback-after-diff graphql-error-after-diff; do
+# Changes requested by a peer still produce a findings report once CI passes and there are no conflicts.
+start_case changes-requested-still-reported
+edit_fixture before detail '.reviews = [{author: {login: "bob"}, state: "CHANGES_REQUESTED", submittedAt: "2026-11-27T10:00:00Z"}]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'expected PR17.md findings report'
+if [ -f "$WORKER/PR17.md" ]; then
+  grep -qF '@bob' "$WORKER/PR17.md" || fail 'expected @bob in PR17.md'
+  grep -qF 'CI checks: PASSED (no merge conflicts)' "$WORKER/PR17.md" || fail 'expected CI header in PR17.md'
+fi
+assert_json 'PR with changes requested must be recorded ready with findings_file' '
+  keys == ["17"] and .["17"].decision == "ready" and .["17"].findings_file == "PR17.md"
+' "$WORKER/state/parsed_prs.json"
+assert_json 'warning notification must mention 1 findings' '
+  length == 1 and any(.[0].args[]; contains("1 findings, see PR17.md"))
+' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+# Already approved/merged/closed PRs are ignored before diff/AI.
+for scenario in already-approved already-merged already-closed; do
   start_case "$scenario"
   case "$scenario" in
-    head-changes-after-diff) edit_pr after '.headRefOid = $head' --arg head "$OTHER_HEAD" ;;
-    check-pending-after-diff)
-      edit_fixture after checks '.check_runs += [(.check_runs[0] | .id = 102 | .status = "in_progress" | .conclusion = null | .completed_at = null)]'
+    already-approved) edit_fixture before detail '.reviewDecision = "APPROVED"' ;;
+    already-merged) edit_fixture before detail '.state = "MERGED"' ;;
+    already-closed) edit_fixture before detail '.state = "CLOSED"' ;;
+  esac
+  run_worker
+  assert_ignored
+  assert_calls before diff 0
+  finish_case
+done
+
+# Post-AI recheck blocks notification when the PR changes, develops conflicts, fails CI, or recheck fails.
+for scenario in \
+    head-changes-after-diff draft-after-diff conflict-after-diff merge-unknown-after-diff \
+    ci-failing-after-diff ci-pending-after-diff recheck-api-failure recheck-empty-response; do
+  start_case "$scenario"
+  case "$scenario" in
+    head-changes-after-diff) edit_fixture after recheck '.headRefOid = $head' --arg head "$OTHER_HEAD" ;;
+    draft-after-diff) edit_fixture after recheck '.isDraft = true' ;;
+    conflict-after-diff) edit_fixture after recheck '.mergeable = "CONFLICTING" | .mergeStateStatus = "DIRTY"' ;;
+    merge-unknown-after-diff) edit_fixture after recheck '.mergeable = "UNKNOWN" | .mergeStateStatus = "UNKNOWN"' ;;
+    ci-failing-after-diff)
+      edit_fixture after recheck '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "FAILURE"}]'
       ;;
-    review-pending-after-diff)
-      edit_pr after '.reviews.nodes = [{state: "PENDING", body: "", commit: {oid: .headRefOid}}]'
+    ci-pending-after-diff)
+      edit_fixture after recheck '.statusCheckRollup += [{name: "e2e", status: "IN_PROGRESS", conclusion: null}]'
       ;;
-    changes-requested-after-diff)
-      edit_pr after '.reviews.nodes = [{state: "CHANGES_REQUESTED", body: "", commit: {oid: .headRefOid}}]'
-      ;;
-    commented-feedback-after-diff)
-      edit_pr after '.reviews.nodes = [{state: "COMMENTED", body: "**[WARNING]:** New feedback", commit: {oid: .headRefOid}}]'
-      ;;
-    summary-warning-after-diff) edit_fixture after comments '.[0].body = $body' --arg body "$WARNING_BODY" ;;
-    inline-feedback-after-diff)
-      edit_pr after '.reviewThreads.nodes = [{isResolved: false, comments: {
-        nodes: [{author: {login: "review-bot"}}], pageInfo: {hasNextPage: false}}}]'
-      ;;
-    graphql-error-after-diff) edit_fixture after graphql '.errors = [{message: "Synthetic recheck failure"}]' ;;
+    recheck-api-failure) : > "$CASE_DIR/fixtures/after/recheck.fail" ;;
+    recheck-empty-response) : > "$CASE_DIR/fixtures/after/recheck.json" ;;
   esac
   run_worker
   assert_blocked
   assert_calls before diff 1
-  assert_calls before graphql 1
-  assert_calls after checks 1
+  assert_calls after recheck 1
   finish_case
 done
 
-start_case blocked-becomes-clean-next-cycle
-edit_fixture before comments '.[0].body = $body' --arg body "$WARNING_BODY"
+# Post-AI recheck records ignored if the PR was approved, merged, or closed while AI ran.
+for scenario in approved-after-diff merged-after-diff closed-after-diff; do
+  start_case "$scenario"
+  case "$scenario" in
+    approved-after-diff) edit_fixture after recheck '.reviewDecision = "APPROVED"' ;;
+    merged-after-diff) edit_fixture after recheck '.state = "MERGED"' ;;
+    closed-after-diff) edit_fixture after recheck '.state = "CLOSED"' ;;
+  esac
+  run_worker
+  assert_ignored
+  assert_calls before diff 1
+  assert_calls after recheck 1
+  finish_case
+done
+
+# Failing CI skips & retries silently across cycles, clearing stale retries, then succeeds once CI passes.
+start_case failing-ci-becomes-clean-next-cycle
+edit_fixture before detail '.statusCheckRollup += [{name: "e2e", status: "COMPLETED", conclusion: "FAILURE"}]'
 mkdir -p "$WORKER/state"
 printf '%s\n' '{"17":{"retries":1,"kind":"bot-failed"}}' > "$WORKER/state/retries.json"
 run_worker
 assert_blocked
 assert_calls before diff 0
-edit_fixture before comments '.[0].body = $body' --arg body "$CLEAN_BODY"
+edit_fixture before detail '.statusCheckRollup = [{name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS"}]'
 run_worker
 assert_ready
-assert_clean_gate_rechecked
+assert_calls before diff 1
+assert_calls after recheck 1
 finish_case
 
+# Conflicting PR skips & retries silently, then succeeds once conflicts are resolved.
+start_case conflict-resolved-next-cycle
+edit_fixture before detail '.mergeable = "CONFLICTING" | .mergeStateStatus = "DIRTY"'
+run_worker
+assert_blocked
+assert_calls before diff 0
+edit_fixture before detail '.mergeable = "MERGEABLE" | .mergeStateStatus = "BLOCKED"'
+edit_fixture after recheck '.mergeable = "MERGEABLE" | .mergeStateStatus = "BLOCKED"'
+run_worker
+assert_ready
+assert_calls before diff 1
+assert_calls after recheck 1
+finish_case
+
+# Blocked PR stays silent beyond RETRY_LIMIT without being permanently ignored.
 start_case blocked-remains-silent-beyond-retry-limit
-edit_fixture before checks '.check_runs = []'
+edit_fixture before detail '.statusCheckRollup = [{name: "unit-tests", status: "COMPLETED", conclusion: "FAILURE"}]'
 run_worker
 assert_blocked
 run_worker
 assert_blocked
-assert_calls before checks 1
+assert_calls before detail 1
 assert_calls before diff 0
 finish_case
 
+# Clean PR notifies only once and is skipped on subsequent cycles.
 start_case clean-notifies-only-once
 run_worker
 assert_ready
-assert_clean_gate_rechecked
+assert_calls before diff 1
+assert_calls after recheck 1
 cp "$WORKER/state/parsed_prs.json" "$CASE_DIR/first-state.json"
 run_worker
 assert_ready
 cmp -s "$CASE_DIR/first-state.json" "$WORKER/state/parsed_prs.json" || fail 'ready state changed on repeated cycle'
-assert_calls before checks 0
+assert_calls before detail 0
 assert_calls before diff 0
+assert_calls after recheck 0
+finish_case
+
+# Mock kilo2 CLI invocation: models takes no args, run uses -m provider/model#variant and --archived.
+make_mock_kilo2() {
+  local reply="$1" models_out="${2:-test-provider/test-model}" bin="$CASE_DIR/bin/kilo2"
+  mkdir -p "$CASE_DIR/bin"
+  cat > "$bin" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  --version)
+    printf 'kilo2 v0.0.0-v2-synthetic\n'
+    ;;
+  models)
+    if [ "\$#" -ne 1 ]; then
+      printf 'ERROR: Unexpected positional argument\n' >&2
+      exit 1
+    fi
+    printf '%s\n' "$models_out"
+    ;;
+  run)
+    shift
+    printf '%s' "\${1:-}" > "$CASE_DIR/kilo2.prompt"
+    printf '%s\n' "\$@" > "$CASE_DIR/kilo2.args"
+    has_model=0 has_archived=0 has_variant_flag=0
+    while [ "\$#" -gt 0 ]; do
+      case "\$1" in
+        -m) [ "\${2:-}" = "test-provider/test-model#test" ] && has_model=1; shift 2 ;;
+        --archived) has_archived=1; shift ;;
+        --variant) has_variant_flag=1; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ "\$has_model" = 1 ] || { printf 'wrong -m arg\n' >&2; exit 2; }
+    [ "\$has_archived" = 1 ] || { printf 'missing --archived\n' >&2; exit 2; }
+    [ "\$has_variant_flag" = 0 ] || { printf 'unexpected --variant flag for kilo2\n' >&2; exit 2; }
+    jq -cn --arg text "$reply" '{type:"text",part:{text:\$text}}'
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "$bin"
+  printf 'AI_BIN="%s"\n' "$bin" >> "$WORKER/config.env"
+  printf 'diff --git a/a.txt b/a.txt\n+hello\n' > "$CASE_DIR/fixtures/before/diff.patch"
+}
+
+start_case ai-kilo2-ok
+ALLOW_AI_CONFIG=1
+make_mock_kilo2 "OK"
+run_worker
+assert_ready
+assert_calls before diff 1
+assert_calls after recheck 1
+finish_case
+
+start_case ai-kilo2-issues
+ALLOW_AI_CONFIG=1
+make_mock_kilo2 $'ISSUES\n- a.txt:1 synthetic bug'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'expected PR17.md with AI findings'
+if [ -f "$WORKER/PR17.md" ]; then
+  grep -qF 'synthetic bug' "$WORKER/PR17.md" || fail 'expected AI finding text in PR17.md'
+fi
+assert_json 'PR with AI issues must be recorded ready with findings_file' '
+  keys == ["17"] and .["17"].decision == "ready" and .["17"].findings_file == "PR17.md"
+' "$WORKER/state/parsed_prs.json"
+finish_case
+
+start_case ai-kilo2-prompt-inline-review
+ALLOW_AI_CONFIG=1
+edit_fixture before detail '.title = "Fix $(uname) `id` %s \"quotes\""'
+make_mock_kilo2 "OK"
+run_worker
+assert_ready
+[ -f "$CASE_DIR/kilo2.prompt" ] || fail 'expected captured AI prompt'
+if [ -f "$CASE_DIR/kilo2.prompt" ]; then
+  grep -qF 'Fix $(uname) `id` %s "quotes"' "$CASE_DIR/kilo2.prompt" || fail 'PR title was not preserved literally in prompt'
+  grep -qF "Head commit SHA: $HEAD" "$CASE_DIR/kilo2.prompt" || fail 'missing head commit SHA in prompt'
+  grep -qF 'repos/example/project/pulls/17/reviews' "$CASE_DIR/kilo2.prompt" || fail 'missing PR reviews endpoint in prompt'
+  grep -qF 'repos/example/project/pulls/17/comments' "$CASE_DIR/kilo2.prompt" || fail 'missing PR comments endpoint in prompt'
+  grep -qF '"event": "COMMENT"' "$CASE_DIR/kilo2.prompt" || fail 'missing COMMENT review event instruction in prompt'
+  grep -qF 'gh api -X POST' "$CASE_DIR/kilo2.prompt" || fail 'missing gh api POST instruction in prompt'
+fi
+finish_case
+
+start_case ai-kilo2-model-missing
+ALLOW_AI_CONFIG=1
+make_mock_kilo2 "OK" "test-provider/other-model"
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'expected PR17.md for ai-failed'
+assert_json 'missing model must record ai-failed after retry limit' '
+  keys == ["17"] and .["17"].decision == "ai-failed" and .["17"].findings_file == "PR17.md"
+' "$WORKER/state/parsed_prs.json"
+finish_case
+
+# Mock v1 CLI invocation: still passes -m provider/model --variant <v> without --archived.
+start_case ai-v1-ok
+ALLOW_AI_CONFIG=1
+mkdir -p "$CASE_DIR/bin"
+cat > "$CASE_DIR/bin/kilo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  --version) printf '7.8.40\n' ;;
+  models)
+    [ "$#" -eq 1 ] || exit 1
+    printf 'test-provider/test-model\n'
+    ;;
+  run)
+    shift
+    has_model=0 has_variant=0 has_archived=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -m) [ "${2:-}" = "test-provider/test-model" ] && has_model=1; shift 2 ;;
+        --variant) [ "${2:-}" = "test" ] && has_variant=1; shift 2 ;;
+        --archived) has_archived=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    [ "$has_model" = 1 ] && [ "$has_variant" = 1 ] && [ "$has_archived" = 0 ] || exit 2
+    printf '{"type":"text","part":{"text":"OK"}}\n'
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$CASE_DIR/bin/kilo"
+printf 'AI_BIN="%s"\n' "$CASE_DIR/bin/kilo" >> "$WORKER/config.env"
+printf 'diff --git a/a.txt b/a.txt\n+hello\n' > "$CASE_DIR/fixtures/before/diff.patch"
+run_worker
+assert_ready
+assert_calls before diff 1
+assert_calls after recheck 1
+finish_case
+
+# Stopping an in-flight worker tears down its AI child process group, temp files, and lock.
+start_case stop-kills-ai-process-group
+ALLOW_AI_CONFIG=1
+cp "$ROOT/stop.sh" "$WORKER/stop.sh"
+mkdir -p "$CASE_DIR/bin"
+cat > "$CASE_DIR/bin/kilo2" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  --version) printf 'kilo2 v0.0.0-v2-synthetic\n' ;;
+  models) printf 'test-provider/test-model\n' ;;
+  run)
+    sleep 30 &
+    grandchild=\$!
+    printf '%s\n' "\$\$" > "$CASE_DIR/ai.pid"
+    printf '%s\n' "\$grandchild" > "$CASE_DIR/grandchild.pid"
+    wait "\$grandchild"
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$CASE_DIR/bin/kilo2"
+printf 'AI_BIN="%s"\nAI_TIMEOUT=30\n' "$CASE_DIR/bin/kilo2" >> "$WORKER/config.env"
+printf 'diff --git a/a.txt b/a.txt\n+hello\n' > "$CASE_DIR/fixtures/before/diff.patch"
+CYCLE=1
+HOME="$CASE_DIR/home" TMPDIR="$CASE_DIR/tmp" GH_CONFIG_DIR="$CASE_DIR/home/gh" \
+  GH_TOKEN=synthetic GITHUB_TOKEN=synthetic TEST_CASE_DIR="$CASE_DIR" TEST_CYCLE="$CYCLE" \
+  /bin/bash "$WORKER/check_prs.sh" > "$CASE_DIR/worker.1.log" 2>&1 &
+worker_pid=$!
+waited=0
+while [ ! -s "$CASE_DIR/grandchild.pid" ] && [ "$waited" -lt 100 ]; do
+  sleep 0.1
+  waited=$((waited + 1))
+done
+if [ ! -s "$CASE_DIR/ai.pid" ] || [ ! -s "$CASE_DIR/grandchild.pid" ]; then
+  kill -9 "$worker_pid" 2>/dev/null || true
+  wait "$worker_pid" 2>/dev/null || true
+  fail 'mock kilo2 did not start in time'
+else
+  ai_child_pid="$(command cat "$CASE_DIR/ai.pid")"
+  grandchild_pid="$(command cat "$CASE_DIR/grandchild.pid")"
+  # Run stop.sh with a mocked crontab so the real user crontab is untouched.
+  crontab() {
+    case "${1:-}" in
+      -l) printf '# git-pr-notifier-job\n*/2 * * * * %s/check_prs.sh\n' "$WORKER" ;;
+      -) command cat >/dev/null ;;
+    esac
+  }
+  export -f crontab
+  stop_rc=0
+  /bin/bash "$WORKER/stop.sh" > "$CASE_DIR/stop.log" 2>&1 || stop_rc=$?
+  unset -f crontab
+  wait "$worker_pid" 2>/dev/null || true
+  [ "$stop_rc" = 0 ] || fail "stop.sh exit was $stop_rc, expected 0"
+  if kill -0 "$worker_pid" 2>/dev/null; then
+    kill -9 "$worker_pid" 2>/dev/null || true
+    fail "worker pid $worker_pid survived stop.sh"
+  fi
+  if kill -0 "$ai_child_pid" 2>/dev/null; then
+    kill -9 "$ai_child_pid" 2>/dev/null || true
+    fail "AI child pid $ai_child_pid survived stop.sh"
+  fi
+  if kill -0 "$grandchild_pid" 2>/dev/null; then
+    kill -9 "$grandchild_pid" 2>/dev/null || true
+    fail "AI grandchild pid $grandchild_pid survived stop.sh"
+  fi
+  [ ! -e "$WORKER/state/locks/.check.lock" ] || fail 'worker lock was not cleaned up after stop.sh'
+  if compgen -G "$CASE_DIR/tmp/pr17.*" >/dev/null; then
+    fail 'temp AI files leaked after stop.sh'
+  fi
+fi
 finish_case
 
 printf '%s tests, %s failed\n' "$TOTAL" "$FAILED"

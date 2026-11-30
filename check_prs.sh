@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # git-pr-notifier - worker.
 # Invoked by cron every 2 minutes (installed by start.sh) and once by start.sh.
-# For new open PRs in $REPO authored by any login in $AUTHORS: wait for the "$BOT_CHECK_NAME"
-# check and review verdict to be clean, counter-verify the diff with the local Kilo CLI, run
-# heuristic scans for issues the bot did not flag, notify on macOS, and persist
-# findings. State lives in ./state/.
+# For new open PRs in $REPO authored by any login in $AUTHORS: wait for CI checks to pass
+# and the PR to have no merge conflicts, counter-verify the diff with the local Kilo CLI,
+# run heuristic scans, notify on macOS, and persist findings. State lives in ./state/.
 set -euo pipefail
 
 export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
@@ -17,7 +16,7 @@ cd "$SCRIPT_DIR"
 # published in this repository. See config.env.example.
 REPO=""
 AUTHORS=""
-BOT_CHECK_NAME=""
+BOT_CHECK_NAME=""  # optional; when set, excluded from CI check evaluation
 RETRY_LIMIT=""
 SOUND=""
 AI_PROVIDER=""
@@ -58,7 +57,7 @@ now_iso() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 # Every knob must come from config.env: fail loudly instead of running
 # unattended with empty values.
 missing=""
-for var in REPO AUTHORS BOT_CHECK_NAME RETRY_LIMIT SOUND AI_PROVIDER AI_MODEL_ID AI_VARIANT AI_TIMEOUT; do
+for var in REPO AUTHORS RETRY_LIMIT SOUND AI_PROVIDER AI_MODEL_ID AI_VARIANT AI_TIMEOUT; do
   [ -n "${!var:-}" ] || missing="$missing $var"
 done
 if [ -n "$missing" ]; then
@@ -68,14 +67,14 @@ fi
 AI_MODEL="$AI_PROVIDER/$AI_MODEL_ID"
 
 # Which Kilo CLI runs the AI counter-check. Precedence: AI_BIN from
-# config.env > the first `kilo` on PATH (including ~/.bun/bin above) >
-# the published npm CLI via bunx. AI_BIN is expanded unquoted, so it is a
-# single executable path (or a command prefix like the bunx fallback) without
-# spaces. It must support the v1 CLI flags used below: `--version`,
-# `models <provider>`, and `run -m <provider/model> --variant <v> --auto
-# --format json --title <t> -f <file>`.
+# config.env > the first `kilo2` or `kilo` on PATH (including ~/.bun/bin
+# above) > the published npm CLI via bunx. AI_BIN is expanded unquoted, so it
+# is a single executable path (or a command prefix like the bunx fallback)
+# without spaces. Both kilo2 (`models`, `run -m <provider/model#variant>
+# --auto --archived --format json`) and v1 (`models`, `run -m <provider/model>
+# --variant <v> --auto --format json`) are supported.
 if [ -z "${AI_BIN:-}" ]; then
-  AI_BIN="$(command -v kilo || true)"
+  AI_BIN="$(command -v kilo2 || command -v kilo || true)"
 fi
 if [ -z "$AI_BIN" ]; then
   AI_BIN="bunx @kilocode/cli"
@@ -100,128 +99,149 @@ notify() {
 count_lines() { printf '%s' "$1" | grep -c . || true; }
 
 # with_timeout <seconds> <cmd...>: run cmd in its own process group; on expiry
-# kill the whole group and exit 124 (GNU timeout convention)
+# kill the whole group and exit 124 (GNU timeout convention), and on TERM/INT/HUP
+# forward termination to the whole group so stopping check_prs.sh leaves no orphans.
 with_timeout() {
   local secs="$1"; shift
-  perl -e '
-    use POSIX qw(WNOHANG);
+  local -a cmd=(perl -e '
+    use POSIX qw(WNOHANG :errno_h);
     my $secs = shift @ARGV;
-    defined(my $pid = fork()) or exit 127;
+    my $pid;
+    my $terminate = sub {
+      my ($code) = @_;
+      alarm 0;
+      if (defined $pid && $pid > 0) {
+        kill "TERM", -$pid, $pid;
+        my $deadline = time() + 2;
+        my $reaped = 0;
+        while (time() < $deadline) {
+          my $r = waitpid($pid, &WNOHANG);
+          if ($r == $pid || $r == -1) { $reaped = 1; last; }
+          select(undef, undef, undef, 0.05);
+        }
+        if (!$reaped) {
+          kill "KILL", -$pid, $pid;
+          waitpid($pid, 0);
+        } else {
+          kill "KILL", -$pid;
+        }
+      }
+      exit $code;
+    };
+    $SIG{TERM} = sub { $terminate->(143); };
+    $SIG{INT}  = sub { $terminate->(130); };
+    $SIG{HUP}  = sub { $terminate->(129); };
+    $SIG{ALRM} = sub {
+      alarm 0;
+      if (defined $pid && $pid > 0) {
+        kill "KILL", -$pid, $pid;
+        waitpid($pid, 0);
+      }
+      exit 124;
+    };
+    defined($pid = fork()) or exit 127;
     if ($pid == 0) {
+      $SIG{TERM} = $SIG{INT} = $SIG{HUP} = $SIG{ALRM} = "DEFAULT";
       setpgrp(0, 0);
       exec @ARGV or exit 127;
     }
-    $SIG{ALRM} = sub {
-      return if waitpid($pid, &WNOHANG) != 0;
-      kill "KILL", -$pid;
-      waitpid($pid, 0);
-      exit 124;
-    };
     alarm $secs;
-    waitpid($pid, 0);
+    my $r;
+    do { $r = waitpid($pid, 0); } while ($r == -1 && $! == EINTR);
     my $st = $?;
     exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
-  ' "$secs" "$@"
+  ' "$secs" "$@")
+  # When launched via `with_timeout ... &`, replace the subshell with perl so
+  # $! is the supervisor PID directly and receives SIGTERM from cleanup().
+  if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then
+    exec "${cmd[@]}"
+  else
+    "${cmd[@]}"
+  fi
 }
 
-# A successful check means the review ran, not that the bot found no issues.
-# Require its current-run summary and check unresolved inline feedback too.
-bot_is_clean() {
-  local number="$1" head="$2" bot app_id completed_at comments summary feedback
-  BOT_WAIT_REASON="could not verify the latest bot check"
-  if ! check_json="$(gh api --paginate --method GET "repos/$REPO/commits/$head/check-runs" \
-      -f check_name="$BOT_CHECK_NAME" -f filter=all -f per_page=100 | \
-      jq -sc --arg name "$BOT_CHECK_NAME" --arg head "$head" '
-        [.[] | .check_runs[] | select(.name == $name and .head_sha == $head)]
-        | max_by(.id) // empty | . + {detailsUrl: .details_url}')"; then
+# Require at least one passed CI check, zero failing/pending/unrecognized CI checks,
+# and a non-conflicting (determined) mergeable status before running AI or notifying.
+# Sets PR_WAIT_REASON on failure (returns 1).
+pr_is_ready() {
+  local detail_json="$1" expected_head="${2:-}" status_line
+  PR_WAIT_REASON="could not inspect PR readiness"
+  if [ -z "$detail_json" ]; then
     return 1
   fi
-  BOT_WAIT_REASON="bot check is missing, pending, unsuccessful, or has annotations"
-  if [ -z "$check_json" ] || ! jq -e '
-      .status == "completed" and .conclusion == "success"
-      and .output.annotations_count == 0
-      and (.app.id | type) == "number" and (.app.slug | type) == "string"
-      and (.app.slug | length) > 0 and (.completed_at | type) == "string"
-      and (.completed_at | length) > 0
-    ' <<<"$check_json" >/dev/null; then
-    return 1
-  fi
-  bot="$(jq -r '.app.slug' <<<"$check_json")"
-  app_id="$(jq '.app.id' <<<"$check_json")"
-  completed_at="$(jq -r '.completed_at' <<<"$check_json")"
+  if ! status_line="$(jq -r --arg expected_head "$expected_head" --arg bot_name "${BOT_CHECK_NAME:-}" '
+      def check_name: (.name // .context // "unnamed check");
+      def is_check_run:
+        ((.__typename // "") == "CheckRun")
+        or ((.__typename // "") == "" and (has("status") or (has("name") and (has("context") | not))));
+      def is_status_context:
+        ((.__typename // "") == "StatusContext")
+        or ((.__typename // "") == "" and (has("context") or (has("state") and (has("status") | not))));
+      def is_passed:
+        (is_check_run and .status == "COMPLETED" and .conclusion == "SUCCESS")
+        or (is_status_context and .state == "SUCCESS");
+      def is_neutral_or_skipped:
+        is_check_run and .status == "COMPLETED"
+        and (.conclusion == "NEUTRAL" or .conclusion == "SKIPPED");
+      def is_pending:
+        (is_check_run and (.status == "QUEUED" or .status == "IN_PROGRESS" or .status == "PENDING"
+                           or .status == "REQUESTED" or .status == "WAITING"))
+        or (is_status_context and (.state == "PENDING" or .state == "EXPECTED"));
+      def is_failing:
+        (is_check_run and .status == "COMPLETED"
+         and (.conclusion == "FAILURE" or .conclusion == "TIMED_OUT" or .conclusion == "ACTION_REQUIRED"
+              or .conclusion == "CANCELLED" or .conclusion == "STARTUP_FAILURE" or .conclusion == "STALE"))
+        or (is_status_context and (.state == "FAILURE" or .state == "ERROR"));
 
-  BOT_WAIT_REASON="could not fetch the bot review summary"
-  if ! comments="$(gh api --paginate "repos/$REPO/issues/$number/comments?per_page=100" | jq -s 'add // []')"; then
+      if (type != "object") then
+        "WAIT:invalid PR details payload"
+      elif ((.headRefOid // "") | length) == 0 then
+        "WAIT:missing head commit"
+      elif ($expected_head != "" and .headRefOid != $expected_head) then
+        "WAIT:PR head commit changed"
+      elif .state != "OPEN" then
+        "WAIT:PR is not open (state=\(.state // "unknown"))"
+      elif (.isDraft // false) == true then
+        "WAIT:PR is a draft"
+      elif (.reviewDecision // "") == "APPROVED" then
+        "WAIT:PR is already approved"
+      elif (.mergeable // "") == "CONFLICTING" or (.mergeStateStatus // "") == "DIRTY" then
+        "WAIT:PR has merge conflicts (mergeable=\(.mergeable // ""), mergeStateStatus=\(.mergeStateStatus // ""))"
+      elif (.mergeable // "") != "MERGEABLE" or (.mergeStateStatus // "") == "UNKNOWN"
+           or (.mergeStateStatus // "") == "DRAFT" or ((.mergeStateStatus // "") | length) == 0 then
+        "WAIT:PR mergeability is not ready (mergeable=\(.mergeable // ""), mergeStateStatus=\(.mergeStateStatus // ""))"
+      elif ((.statusCheckRollup // []) | type) != "array" then
+        "WAIT:invalid CI statusCheckRollup payload"
+      else
+        [ (.statusCheckRollup // [])[]
+          | select($bot_name == "" or (check_name != $bot_name))
+        ] as $checks
+        | [ $checks[] | select(is_failing) | "\(check_name) (\(.conclusion // .state))" ] as $failing
+        | [ $checks[] | select(is_pending) | "\(check_name) (\(.status // .state))" ] as $pending
+        | [ $checks[] | select((is_passed or is_neutral_or_skipped or is_pending or is_failing) | not) | check_name ] as $unknown
+        | [ $checks[] | select(is_passed) ] as $passed
+        | if ($failing | length) > 0 then
+            "WAIT:failing CI checks: \($failing | join(", "))"
+          elif ($pending | length) > 0 then
+            "WAIT:CI checks still pending: \($pending | join(", "))"
+          elif ($unknown | length) > 0 then
+            "WAIT:unrecognized CI check status: \($unknown | join(", "))"
+          elif ($passed | length) == 0 then
+            "WAIT:no passed CI checks yet"
+          else
+            "READY"
+          end
+      end
+    ' <<<"$detail_json" 2>/dev/null)"; then
     return 1
   fi
-  summary="$(jq -c --arg bot "$bot" --argjson app "$app_id" '
-      [.[] | select(.performed_via_github_app.id == $app and .user.type == "Bot")
-       | select((.user.login | sub("\\[bot\\]$"; "")) == $bot)
-       | select((.body // "") | contains("<!-- kilo-review -->"))]
-      | max_by(.updated_at, .id) // empty
-    ' <<<"$comments")" || return 1
-  BOT_WAIT_REASON="bot summary is missing, stale, or reports findings"
-  if [ -z "$summary" ] || ! jq -e --arg completed "$completed_at" '
-      (.body | split("<!-- kilo-review-history -->")[0]) as $current |
-      (.updated_at | type) == "string" and .updated_at >= $completed
-      and ([$current | split("\n")[] | gsub("^\\s+|\\s+$"; "")
-            | select(startswith("**Status:**"))][0]
-           == "**Status:** No Issues Found | **Recommendation:** Merge")
-      and all($current | split("\n")[]
-              | select(test("^\\|[^|]*(CRITICAL|WARNING|SUGGESTION)[^|]*\\|"; "i"));
-        ((capture("^\\|[^|]*\\|\\s*[*]*(?<count>[0-9]+)[*]*\\s*\\|") // {}).count == "0"))
-    ' <<<"$summary" >/dev/null; then
-    return 1
+  if [ "$status_line" = "READY" ]; then
+    PR_WAIT_REASON=""
+    return 0
   fi
-
-  BOT_WAIT_REASON="could not verify bot review threads"
-  # The author filter needs [bot], although returned GraphQL logins omit it.
-  if ! feedback="$(gh api graphql --paginate \
-      -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$number" -f bot="${bot}[bot]" \
-      -f query='query($owner: String!, $name: String!, $number: Int!, $bot: String!, $endCursor: String) {
-        repository(owner: $owner, name: $name) {
-          pullRequest(number: $number) {
-            headRefOid state isDraft reviewDecision
-            reviews(last: 1, author: $bot) { nodes { state body commit { oid } } }
-            reviewThreads(first: 100, after: $endCursor) {
-              pageInfo { hasNextPage endCursor }
-              nodes {
-                isResolved
-                comments(first: 100) {
-                  nodes { author { login } }
-                  pageInfo { hasNextPage }
-                }
-              }
-            }
-          }
-        }
-      }' | jq -s '.')"; then
-    return 1
-  fi
-  BOT_WAIT_REASON="bot feedback is unresolved or incomplete, or the PR changed"
-  if ! jq -e --arg head "$head" --arg bot "$bot" '
-      length > 0 and all(.[];
-        ((.errors // []) | length) == 0 and
-        (.data.repository.pullRequest | .headRefOid == $head
-          and .state == "OPEN" and .isDraft == false and .reviewDecision != "APPROVED"
-          and (.reviews.nodes | type) == "array"
-          and all(.reviews.nodes[];
-            (.state | type) == "string" and .state != "PENDING" and .state != "CHANGES_REQUESTED"
-            and (.commit.oid != $head or .state == "DISMISSED"
-                 or ((.body // "" | gsub("\\s"; "")) == "")))
-          and (.reviewThreads.nodes | type) == "array"
-          and all(.reviewThreads.nodes[];
-            .isResolved == true or
-            (.isResolved == false and .comments.pageInfo.hasNextPage == false
-             and (.comments.nodes | length) > 0
-             and all(.comments.nodes[];
-               (.author.login | type) == "string"
-               and ((.author.login | sub("\\[bot\\]$"; "")) != $bot))))))
-      and .[-1].data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage == false
-    ' <<<"$feedback" >/dev/null; then
-    return 1
-  fi
-  return 0
+  PR_WAIT_REASON="${status_line#WAIT:}"
+  [ -n "$PR_WAIT_REASON" ] || PR_WAIT_REASON="PR is not ready"
+  return 1
 }
 
 # --- Lock (mkdir-based; no flock on macOS) ---
@@ -245,12 +265,40 @@ else
 fi
 printf '%s\n' "$$" > "$PID_FILE"
 
+ai_pid=""
+ai_diff=""
+ai_out=""
+ai_err=""
+
+stop_ai_child() {
+  if [ -n "${ai_pid:-}" ] && kill -0 "$ai_pid" 2>/dev/null; then
+    kill "$ai_pid" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$ai_pid" 2>/dev/null && [ "$waited" -lt 40 ]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$ai_pid" 2>/dev/null; then
+      kill -9 "$ai_pid" 2>/dev/null || true
+    fi
+    wait "$ai_pid" 2>/dev/null || true
+  fi
+  ai_pid=""
+}
+
 cleanup() {
-  if [ "$LOCK_ACQUIRED" = "1" ]; then
+  # Only the top-level worker owns the lock and child cleanup.
+  [ "${BASH_SUBSHELL:-0}" -eq 0 ] || return 0
+  stop_ai_child
+  rm -f "${ai_diff:-}" "${ai_out:-}" "${ai_err:-}"
+  if [ "$LOCK_ACQUIRED" = "1" ] && [ "$(cat "$PID_FILE" 2>/dev/null || true)" = "$$" ]; then
     rm -rf "$LOCK_DIR"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # --- Preflight ---
 # --- Preflight: gh must reach the API with the effective credential ---
@@ -357,13 +405,15 @@ while IFS= read -r pr; do
   number="$(jq -r '.number' <<<"$pr")"
   pr_author="$(jq -r '.author.login // ""' <<<"$pr")"
 
-  # Drafts: bot check does not run on drafts; leave unknown (no retry budget).
+  # Drafts: skip until ready for review; leave unknown (no retry budget).
   if [ "$(jq -r '.isDraft // false' <<<"$pr")" = "true" ]; then
     log "PR #$number is a draft; leaving untracked until out of draft"
     continue
   fi
 
-  if ! detail="$(gh pr view "$number" -R "$REPO" --json headRefOid,statusCheckRollup,reviews,mergeable,mergeStateStatus,files,state,reviewDecision 2>/dev/null)"; then
+  if ! detail="$(gh pr view "$number" -R "$REPO" --json headRefOid,title,isDraft,statusCheckRollup,reviews,mergeable,mergeStateStatus,files,state,reviewDecision 2>/dev/null)" \
+     || [ -z "$detail" ] \
+     || ! jq -e 'type == "object"' <<<"$detail" >/dev/null 2>&1; then
     log "WARN: could not fetch details for PR #$number; retrying next cycle"
     continue
   fi
@@ -379,41 +429,18 @@ while IFS= read -r pr; do
   fi
 
   head_sha="$(jq -r '.headRefOid // ""' <<<"$detail")"
-  BOT_WAIT_REASON="missing head commit"
-  # Bot findings are already visible on GitHub: wait silently until they are
-  # resolved, without spending the retry budget or permanently ignoring the PR.
-  if [ -z "$head_sha" ] || ! bot_is_clean "$number" "$head_sha"; then
+  # Wait silently until CI checks pass and the PR has no merge conflicts,
+  # without spending the AI retry budget or permanently ignoring the PR.
+  if [ -z "$head_sha" ] || ! pr_is_ready "$detail"; then
     clear_retry "$number"
-    log "PR #$number: waiting silently for a clean bot review (${BOT_WAIT_REASON:-missing head commit})"
+    log "PR #$number: waiting silently (${PR_WAIT_REASON:-missing head commit})"
     continue
   fi
 
-  # --- Bot check OK: heuristic scan for issues the bot did not flag ---
+  # --- CI passed and no conflicts: heuristic scan ---
   findings_file="null"
   notify_msg="✅ PR #$number is ready for review"
   out_file="$SCRIPT_DIR/PR${number}.md"
-
-  failing_checks="$(jq -r '
-    [ (.statusCheckRollup // [])[]
-      | select(((.status == "COMPLETED") and
-                (.conclusion == "FAILURE" or .conclusion == "TIMED_OUT" or
-                 .conclusion == "ACTION_REQUIRED" or .conclusion == "CANCELLED" or
-                 .conclusion == "STARTUP_FAILURE"))
-               or (.state == "FAILURE"))
-      | if has("name") then "- \(.name) (\(.conclusion // .state))"
-        else "- \(.context) (\(.state))" end
-    ] | join("\n")' <<<"$detail")"
-
-  mergeable="$(jq -r '.mergeable // ""' <<<"$detail")"
-  merge_state="$(jq -r '.mergeStateStatus // ""' <<<"$detail")"
-  conflict_reason=""
-  if [ "$mergeable" = "CONFLICTING" ] && [ "$merge_state" = "DIRTY" ]; then
-    conflict_reason="mergeable = CONFLICTING; mergeStateStatus = DIRTY"
-  elif [ "$mergeable" = "CONFLICTING" ]; then
-    conflict_reason="mergeable = CONFLICTING"
-  elif [ "$merge_state" = "DIRTY" ]; then
-    conflict_reason="mergeStateStatus = DIRTY"
-  fi
 
   changes_requested="$(jq -r '
     [ (.reviews // [])[] | select(.author != null) ]
@@ -426,14 +453,6 @@ while IFS= read -r pr; do
 
   findings_count=0
   sections=""
-  if [ -n "$failing_checks" ]; then
-    findings_count=$((findings_count + $(count_lines "$failing_checks")))
-    sections+="## Failing CI checks"$'\n\n'"$failing_checks"$'\n\n'
-  fi
-  if [ -n "$conflict_reason" ]; then
-    findings_count=$((findings_count + 1))
-    sections+="## Merge conflict"$'\n\n'"- $conflict_reason"$'\n\n'
-  fi
   if [ -n "$changes_requested" ]; then
     findings_count=$((findings_count + $(count_lines "$changes_requested")))
     sections+="## Changes requested"$'\n\n'"$changes_requested"$'\n\n'
@@ -455,27 +474,100 @@ while IFS= read -r pr; do
     log "PR #$number: diff is empty; skipping AI counter-check"
   else
     # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
-    if ! $AI_BIN --version >/dev/null 2>&1; then
+    if ! ai_version="$($AI_BIN --version 2>/dev/null)"; then
       ai_status="failed"
       ai_reason="sanity check failed: $AI_BIN is not runnable"
     # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
-    elif ! $AI_BIN models "$AI_PROVIDER" 2>/dev/null | grep -qF "$AI_MODEL_ID"; then
+    elif ! ai_models="$($AI_BIN models 2>/dev/null)" || ! grep -qxF "$AI_MODEL" <<<"$ai_models"; then
       ai_status="failed"
-      ai_reason="sanity check failed: model $AI_MODEL_ID not resolvable via $AI_BIN models"
+      ai_reason="sanity check failed: model $AI_MODEL not resolvable via $AI_BIN models"
     else
       [ -f "$AI_CONFIG" ] || printf '%s\n' \
         '{"$schema":"https://app.kilo.ai/config.json","sandbox":{"enabled":false}}' > "$AI_CONFIG"
       pr_title="$(jq -r '.title // ""' <<<"$detail")"
-      ai_prompt="Counter-verify pull request #${number} titled \"${pr_title}\" in repository ${REPO}. The complete PR diff is attached to this message. Verify that the changes are sound and check for anything problematic or overlooked: bugs, security issues, broken functionality, regressions, missing edge cases, unintended behavior changes. Ignore pure style preferences. If the changes are sound and nothing is problematic or overlooked, reply with a single line containing exactly: OK. Otherwise reply with ISSUES on the first line, followed by a concise markdown summary of each real problem with a file/line reference. You may run read-only commands such as gh pr view or gh api for extra context if needed."
+      ai_prompt_header="$(printf '%s\n' \
+        "Counter-verify pull request #${number} titled \"${pr_title}\" in repository ${REPO} (head commit: ${head_sha})." \
+        "" \
+        "PR context:" \
+        "- Repository: ${REPO}" \
+        "- PR number: ${number}" \
+        "- Head commit SHA: ${head_sha}" \
+        "- State check command: gh pr view ${number} -R ${REPO} --json state,isDraft,reviewDecision,headRefOid" \
+        "- Review endpoint: repos/${REPO}/pulls/${number}/reviews" \
+        "- Existing comments endpoint: repos/${REPO}/pulls/${number}/comments")"
+      IFS= read -r -d '' ai_prompt_body <<'EOF' || true
+The complete PR diff is attached to this message.
+
+## 1. Review criteria
+Verify that the changes are sound and check for real, actionable problems: bugs, security issues, broken functionality, regressions, missing edge cases, or unintended behavior changes. Ignore pure style preferences, formatting nitpicks, or speculative concerns without concrete impact.
+You may run read-only commands (such as `gh pr view` or `gh api`) for extra context. Do not modify local files or push git changes.
+
+## 2. If everything is sound
+Do NOT post any comment, review, or approval on GitHub.
+Reply with a single line containing exactly:
+OK
+
+## 3. If real issues are found — notify the PR author via GitHub inline review comments
+Whenever there is something the PR author needs to change, automatically follow up with a single batched GitHub PR review anchored to the problematic files and lines so the author can tackle and track each thread directly in the GitHub UI (instead of only receiving a standalone markdown report):
+
+1. **Pre-post safety and deduplication** (run right before posting):
+   - Run the state check command from the PR context above. If `state` is not `"OPEN"`, `isDraft` is `true`, `reviewDecision` is `"APPROVED"`, or `headRefOid` no longer matches the head commit SHA above, **skip posting** to GitHub and note why in your final summary.
+   - Check the authenticated user (`gh api user -q .login`) and inspect existing reviews/comments via `gh api --paginate` on the review and existing comments endpoints above. Do not post duplicate comments for issues already raised on this PR/commit by the same user (if all findings are already covered, skip posting).
+
+2. **Submit one batched `COMMENT` review**:
+   - Post a single review using JSON via stdin:
+     `gh api -X POST <Review endpoint> --input -`
+   - Payload format:
+     ```json
+     {
+       "commit_id": "<Head commit SHA>",
+       "event": "COMMENT",
+       "body": "Brief summary of the issues found (and any issue that cannot be anchored to a diff line).",
+       "comments": [
+         {
+           "path": "path/from/diff.ext",
+           "line": 42,
+           "side": "RIGHT",
+           "body": "Concise, constructive explanation of what is wrong, its concrete impact, and how to fix it."
+         }
+       ]
+     }
+     ```
+   - Use `"event": "COMMENT"` only (never `"APPROVE"` or `"REQUEST_CHANGES"`).
+   - Every item in `comments` MUST reference a `path` and line number (`line`, and optional `start_line` < `line` with matching `start_side`) that appear inside a diff hunk of the attached PR diff (`side: "RIGHT"` for added or context lines in the new file; `side: "LEFT"` for removed lines in the old file). Never use deprecated `position`.
+   - If a problem involves an unchanged file/line outside the diff hunks, anchor the inline comment to the closest related changed line in the diff that introduces or interacts with the issue (citing the unchanged file/line in the comment body), or include it in the top-level review `body` if no diff line applies.
+   - Write each inline comment directly for the PR author: clear, specific, and actionable. Include a GitHub `suggestion` fenced block when a clean in-place fix applies to the commented line(s).
+   - Never post comments one-by-one in a loop.
+
+3. **Retry once on HTTP 422**:
+   - If the review POST fails with HTTP 422 (usually an out-of-hunk line/side reference), inspect the error, fix the line/side or move unanchorable item(s) into the top-level `body`, and retry once.
+   - If posting still fails, do not hide the findings—include the error summary in your final response.
+
+## 4. Final response format (strictly required)
+Do not output a standalone `OK` line or a line starting with `ISSUES` in intermediate narration before you finish verification and any GitHub review submission.
+- If no real issues: output a single line containing exactly `OK`.
+- If real issues were found: output `ISSUES` on the first line, followed by a concise markdown summary of each real problem with `path:line` references, and a final `GitHub review:` line with the posted review's `html_url` (or why posting was skipped/failed).
+EOF
+      ai_prompt="${ai_prompt_header}"$'\n\n'"${ai_prompt_body}"
+      ai_run_args=()
+      case "$ai_version $(basename "${AI_BIN%% *}")" in
+        *kilo2*|*-v2*)
+          ai_run_args=(-m "${AI_MODEL}#${AI_VARIANT}" --auto --archived --format json)
+          ;;
+        *)
+          ai_run_args=(-m "$AI_MODEL" --variant "$AI_VARIANT" --auto --format json)
+          ;;
+      esac
       log "PR #$number: running AI counter-check with $AI_MODEL via $AI_BIN (reasoning: $AI_VARIANT)"
       # shellcheck disable=SC2086  # AI_BIN may be a two-word command (bunx fallback)
       with_timeout "$AI_TIMEOUT" env KILO_CONFIG="$AI_CONFIG" $AI_BIN run \
         "$ai_prompt" \
-        -m "$AI_MODEL" --variant "$AI_VARIANT" --auto --format json \
+        "${ai_run_args[@]}" \
         --title "PR #${number} counter-check" \
         -f "$ai_diff" > "$ai_out" 2> "$ai_err" &
       ai_pid=$!
       wait "$ai_pid" && AI_RC=0 || AI_RC=$?
+      ai_pid=""
       AI_TEXT="$(jq -rs '[.[] | select(.type=="text") | .part.text] | join("\n")' "$ai_out" 2>/dev/null)" || AI_TEXT=""
       ai_detail="$(tail -n 8 "$ai_err" 2>/dev/null || true)"
       if [ "$AI_RC" = "124" ]; then
@@ -512,12 +604,30 @@ while IFS= read -r pr; do
     fi
   fi
   rm -f "$ai_diff" "$ai_out" "$ai_err"
+  ai_diff=""
+  ai_out=""
+  ai_err=""
 
-  # The AI call can take minutes. Do not notify about an older head or about
-  # bot feedback that appeared while the counter-check was running.
-  if ! bot_is_clean "$number" "$head_sha"; then
+  # The AI call can take minutes. Do not notify about an older head, a PR
+  # that turned into a draft, developed conflicts, or failed CI, or one that
+  # was approved/merged/closed while the counter-check was running.
+  if ! recheck_detail="$(gh pr view "$number" -R "$REPO" --json headRefOid,isDraft,statusCheckRollup,mergeable,mergeStateStatus,state,reviewDecision 2>/dev/null)" \
+     || [ -z "$recheck_detail" ] \
+     || ! jq -e 'type == "object"' <<<"$recheck_detail" >/dev/null 2>&1; then
+    log "WARN: PR #$number: could not recheck PR state after counter-check; retrying next cycle"
+    continue
+  fi
+  recheck_state="$(jq -r '.state // ""' <<<"$recheck_detail")"
+  recheck_decision="$(jq -r '.reviewDecision // ""' <<<"$recheck_detail")"
+  if [ "$recheck_state" = "MERGED" ] || [ "$recheck_state" = "CLOSED" ] || [ "$recheck_decision" = "APPROVED" ]; then
+    record "$number" "$pr_author" "ignored" "null" 0
     clear_retry "$number"
-    log "PR #$number: bot gate changed during counter-check; waiting silently ($BOT_WAIT_REASON)"
+    log "PR #$number: state=$recheck_state reviewDecision=$recheck_decision after counter-check; recorded as ignored"
+    continue
+  fi
+  if ! pr_is_ready "$recheck_detail" "$head_sha"; then
+    clear_retry "$number"
+    log "PR #$number: PR readiness changed during counter-check; waiting silently ($PR_WAIT_REASON)"
     continue
   fi
 
@@ -529,7 +639,7 @@ while IFS= read -r pr; do
         echo
         echo "https://github.com/$REPO/pull/$number"
         echo
-        echo "_This is an AI/tooling failure, **not** a verdict on the PR. Bot check \`$BOT_CHECK_NAME\`: SUCCESS. Scanned: $(now_iso)._"
+        echo "_This is an AI/tooling failure, **not** a verdict on the PR. CI checks: PASSED (no merge conflicts). Scanned: $(now_iso)._"
         echo
         echo "- Model: \`$AI_MODEL\` via \`$AI_BIN\` (reasoning: $AI_VARIANT)"
         echo "- Reason: $ai_reason"
@@ -541,9 +651,6 @@ while IFS= read -r pr; do
           echo '```'
         fi
         printf '%s' "$sections"
-        echo "---"
-        echo
-        echo "_Bot review report: $(jq -r '.detailsUrl // ""' <<<"$check_json")_"
       } > "$out_file"
       log "PR #$number: AI counter-check failed after $BUMP_RESULT cycles -> ai-failed (see PR${number}.md)"
       if [ "$findings_count" -gt 0 ]; then
@@ -570,12 +677,9 @@ while IFS= read -r pr; do
       echo
       echo "https://github.com/$REPO/pull/$number"
       echo
-      echo "_Bot check \`$BOT_CHECK_NAME\`: SUCCESS. AI counter-check: $ai_note. Scanned: $(now_iso)._"
+      echo "_CI checks: PASSED (no merge conflicts). AI counter-check: $ai_note. Scanned: $(now_iso)._"
       echo
       printf '%s' "$sections"
-      echo "---"
-      echo
-      echo "_Bot review report: $(jq -r '.detailsUrl // ""' <<<"$check_json")_"
     } > "$out_file"
     findings_file="\"PR${number}.md\""
     notify_msg="⚠️ PR #$number is ready for review - $findings_count findings, see PR${number}.md"
@@ -583,7 +687,7 @@ while IFS= read -r pr; do
     rm -f "$out_file"
   fi
 
-  log "PR #$number: bot check OK; AI counter-check: $ai_status; $findings_count finding(s)"
+  log "PR #$number: CI passed and no conflicts; AI counter-check: $ai_status; $findings_count finding(s)"
   notify "$notify_msg" "https://github.com/$REPO/pull/$number"
   record "$number" "$pr_author" "ready" "$findings_file" 0
   clear_retry "$number"

@@ -28,6 +28,21 @@ if [ -f "$PID_FILE" ]; then
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
     if kill "$pid" 2>/dev/null; then
+      # Wait for check_prs.sh's trap to terminate its AI child process group
+      # before releasing the lock, so a restarted watcher cannot race it.
+      waited=0
+      while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+        waited=0
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 10 ]; do
+          sleep 0.1
+          waited=$((waited + 1))
+        done
+      fi
       echo "Killed in-flight check (pid $pid)."
     else
       echo "WARN: could not kill in-flight check (pid $pid)."
