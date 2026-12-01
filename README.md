@@ -12,4 +12,6 @@ This should check and validate via Kilocode AI your chosen peer within its PRs a
 
 Notifications require at least one passed CI check with no failing or pending CI checks, and a non-conflicting mergeable status (rechecked after the local AI counter-check). PRs with failing, pending, or missing CI checks, or with merge conflicts, are skipped and rechecked silently each cycle, without consuming the AI retry limit.
 
+For PRs that still have an active `PR<N>.md` findings report, each cycle follows up on review threads started by your GitHub user without re-running the AI counter-check: if a peer posts a follow-up comment or question on an unresolved thread, you get a `❓` notification while `PR<N>.md` stays in place; once all of your review threads are resolved (and CI passes with no merge conflicts), `PR<N>.md` is removed and you get a `✅` notification that the PR is ready to approve.
+
 That's it, feel free to contribute 👋

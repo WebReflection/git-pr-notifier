@@ -80,13 +80,13 @@ if [ -z "$AI_BIN" ]; then
   AI_BIN="bunx @kilocode/cli"
 fi
 
-# notify <message> [url]: desktop notification. With terminal-notifier
+# notify <message> [url] [group]: desktop notification. With terminal-notifier
 # installed and a url given, clicking the notification opens the url in the
 # browser; otherwise falls back to a plain osascript notification.
 notify() {
-  local msg="$1" url="${2:-}"
+  local msg="$1" url="${2:-}" group="${3:-${2:-}}"
   if [ -n "$url" ] && command -v terminal-notifier >/dev/null 2>&1; then
-    if terminal-notifier -title "Kilo PR Watcher" -message "$msg" -sound "$SOUND" -group "$url" -open "$url" >/dev/null 2>&1; then
+    if terminal-notifier -title "Kilo PR Watcher" -message "$msg" -sound "$SOUND" -group "$group" -open "$url" >/dev/null 2>&1; then
       return
     fi
     log "WARN: terminal-notifier notification failed: $msg (falling back to osascript)"
@@ -325,10 +325,6 @@ if [ -s "$RETRY_FILE" ] && jq -e . "$RETRY_FILE" >/dev/null 2>&1; then
   retries="$(cat "$RETRY_FILE")"
 fi
 
-# Work copy so jq can read state without huge argv (--slurpfile).
-tmp_state="$STATE_DIR/.state.work.json"
-printf '%s' "$state" > "$tmp_state"
-
 # --- Stale report cleanup: PRN.md files are only useful while their PR is
 # actionable. Silently remove them when the PR is closed, merged, or has been
 # approved by a peer meanwhile; failures keep the file and only log. ---
@@ -339,6 +335,9 @@ for report in "$SCRIPT_DIR"/PR*.md; do
   n="${BASH_REMATCH[1]}"
   if [[ "$open_numbers" != *",$n,"* ]]; then
     rm -f "$report"
+    if jq -e --arg n "$n" 'has($n)' <<<"$state" >/dev/null 2>&1; then
+      state="$(jq --arg n "$n" '.[$n].findings_file = null | del(.[$n].notified_reply_ids)' <<<"$state")"
+    fi
     log "removed stale report PR${n}.md (PR #$n is closed or merged)"
     continue
   fi
@@ -347,6 +346,9 @@ for report in "$SCRIPT_DIR"/PR*.md; do
     stale_decision="$(jq -r '.reviewDecision // ""' <<<"$stale_json")"
     if [ "$stale_state" != "OPEN" ] || [ "$stale_decision" = "APPROVED" ]; then
       rm -f "$report"
+      if jq -e --arg n "$n" 'has($n)' <<<"$state" >/dev/null 2>&1; then
+        state="$(jq --arg n "$n" '.[$n].findings_file = null | del(.[$n].notified_reply_ids)' <<<"$state")"
+      fi
       log "removed stale report PR${n}.md (PR #$n state=$stale_state reviewDecision=$stale_decision)"
     fi
   else
@@ -354,6 +356,10 @@ for report in "$SCRIPT_DIR"/PR*.md; do
   fi
 done
 shopt -u nullglob
+
+# Work copy so jq can read state without huge argv (--slurpfile).
+tmp_state="$STATE_DIR/.state.work.json"
+printf '%s' "$state" > "$tmp_state"
 
 record() {
   # record <number> <author> <decision> <findings_file_json_literal> <retries>
@@ -363,6 +369,14 @@ record() {
              '.[$n] = {author: $a, decision: $d,
                       recorded_at: $ts, findings_file: $ff, retries: $r}' <<<"$state")"
   log "recorded PR #$number: decision=$decision"
+}
+
+record_notified_replies() {
+  # record_notified_replies <number> <ids_json_array>
+  local number="$1" ids_json="$2"
+  state="$(jq --arg n "$number" --argjson ids "$ids_json" '
+    .[$n].notified_reply_ids = (((.[$n].notified_reply_ids // []) + $ids) | unique)
+  ' <<<"$state")"
 }
 
 bump_retry() {
@@ -391,13 +405,162 @@ state="$(jq --slurpfile S "$tmp_state" --arg ts "$(now_iso)" --argjson authors "
 after_len="$(jq 'length' <<<"$state")"
 log "recorded $((after_len - before_len)) non-watched PRs as ignored"
 
+# --- Follow-up on tracked watched-author PRs that still have an active PRN.md ---
+# Inspects review threads started by the authenticated GitHub user without re-running AI:
+# - All our review threads resolved (+ CI green, no conflicts) -> remove PRN.md & notify ready to approve.
+# - Unresolved thread has new peer reply/question -> notify with ❓ and keep PRN.md for next cycle.
+authors_followup="$(jq -c --slurpfile S "$tmp_state" --argjson authors "$authors_json" '
+  [.[] | . as $pr | ($pr.author.login // "") as $login
+   | select(($authors | index($login)) != null)
+   | ($S[0][$pr.number | tostring] // null) as $rec
+   | select($rec != null
+            and ($rec.decision // "") == "ready"
+            and (($rec.findings_file // "") | length) > 0)
+   | {number: $pr.number, author: $login, findings_file: $rec.findings_file,
+      notified_reply_ids: ($rec.notified_reply_ids // [])}]
+' <<<"$prs")"
+log "watching authors: $AUTHORS"
+log "tracked PRs with findings to follow up: $(jq 'length' <<<"$authors_followup")"
+
+repo_owner="${REPO%%/*}"
+repo_name="${REPO#*/}"
+IFS= read -r -d '' followup_threads_query <<'EOF' || true
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          comments(first: 100) {
+            nodes {
+              id
+              author { login }
+              url
+            }
+          }
+        }
+      }
+    }
+  }
+}
+EOF
+
+if [ -n "$repo_owner" ] && [ -n "$repo_name" ] && [ "$repo_owner/$repo_name" = "$REPO" ]; then
+  while IFS= read -r fpr; do
+    [ -n "$fpr" ] || continue
+    number="$(jq -r '.number' <<<"$fpr")"
+    pr_author="$(jq -r '.author // ""' <<<"$fpr")"
+    findings_file_name="$(jq -r '.findings_file // ""' <<<"$fpr")"
+    notified_ids_json="$(jq -c '.notified_reply_ids // []' <<<"$fpr")"
+    out_file="$SCRIPT_DIR/$findings_file_name"
+
+    if [ ! -f "$out_file" ]; then
+      log "PR #$number (follow-up): $findings_file_name not found on disk; skipping"
+      continue
+    fi
+
+    if ! threads_raw="$(gh api graphql --paginate \
+          -f owner="$repo_owner" -f name="$repo_name" -F number="$number" \
+          -f query="$followup_threads_query" 2>/dev/null)" \
+       || ! threads_summary="$(jq -s --argjson notified "$notified_ids_json" '
+         if (length == 0)
+            or any(.[]; type != "object" or ((.errors // []) | length) > 0)
+            or ((.[0].data.viewer.login // "") == "")
+            or (.[0].data.repository.pullRequest == null)
+         then
+           error("invalid graphql reviewThreads payload")
+         else
+           (.[0].data.viewer.login) as $me
+           | [ .[].data.repository.pullRequest.reviewThreads.nodes[]? | select(. != null) ] as $all_threads
+           | [ $all_threads[]
+               | select((.comments.nodes // []) | length > 0)
+               | select((.comments.nodes[0].author.login // "") == $me)
+             ] as $my_threads
+           | [ $my_threads[] | select((.isResolved // false) == false) ] as $unresolved
+           | [ $unresolved[]
+               | (.comments.nodes // []) as $cs
+               | ([ range(0; $cs | length) | select(($cs[.].author.login // "") == $me) ] | max) as $last_me
+               | $cs[($last_me + 1):][]
+               | select((.author.login // "") != "" and (.author.login // "") != $me and ((.id // "") | length) > 0)
+               | {id, author: .author.login, url: (.url // "")}
+             ] as $pending_replies
+           | [ $pending_replies[] | . as $r | select(($notified | index($r.id)) == null) ] as $new_replies
+           | {
+               my_threads: ($my_threads | length),
+               unresolved: ($unresolved | length),
+               new_replies: $new_replies
+             }
+         end
+       ' <<<"$threads_raw" 2>/dev/null)"; then
+      log "WARN: PR #$number (follow-up): could not inspect review threads; retrying next cycle"
+      continue
+    fi
+
+    my_threads="$(jq -r '.my_threads' <<<"$threads_summary")"
+    unresolved="$(jq -r '.unresolved' <<<"$threads_summary")"
+    if [ "$my_threads" -eq 0 ]; then
+      log "PR #$number (follow-up): no review threads by authenticated user; skipping"
+      continue
+    fi
+
+    if [ "$unresolved" -eq 0 ]; then
+      if ! detail="$(gh pr view "$number" -R "$REPO" --json headRefOid,isDraft,statusCheckRollup,mergeable,mergeStateStatus,state,reviewDecision 2>/dev/null)" \
+         || [ -z "$detail" ] \
+         || ! jq -e 'type == "object"' <<<"$detail" >/dev/null 2>&1; then
+        log "WARN: PR #$number (follow-up): could not fetch PR readiness; retrying next cycle"
+        continue
+      fi
+      pr_state="$(jq -r '.state // ""' <<<"$detail")"
+      review_decision="$(jq -r '.reviewDecision // ""' <<<"$detail")"
+      if [ "$pr_state" = "MERGED" ] || [ "$pr_state" = "CLOSED" ] || [ "$review_decision" = "APPROVED" ]; then
+        rm -f "$out_file"
+        record "$number" "$pr_author" "ignored" "null" 0
+        clear_retry "$number"
+        log "PR #$number (follow-up): state=$pr_state reviewDecision=$review_decision; removed $findings_file_name"
+        continue
+      fi
+      if ! pr_is_ready "$detail"; then
+        log "PR #$number (follow-up): all $my_threads review thread(s) resolved, waiting silently ($PR_WAIT_REASON)"
+        continue
+      fi
+      rm -f "$out_file"
+      log "PR #$number (follow-up): all $my_threads review thread(s) resolved and CI passed; ready to approve"
+      notify "✅ PR #$number comments resolved — ready to approve" "https://github.com/$REPO/pull/$number"
+      record "$number" "$pr_author" "ready" "null" 0
+      clear_retry "$number"
+    else
+      new_reply_count="$(jq '.new_replies | length' <<<"$threads_summary")"
+      if [ "$new_reply_count" -gt 0 ]; then
+        new_reply_ids="$(jq -c '[.new_replies[].id]' <<<"$threads_summary")"
+        pr_url="https://github.com/$REPO/pull/$number"
+        if [ "$new_reply_count" -eq 1 ]; then
+          reply_author="$(jq -r '.new_replies[0].author' <<<"$threads_summary")"
+          reply_url="$(jq -r '.new_replies[0].url // ""' <<<"$threads_summary")"
+          [ -n "$reply_url" ] || reply_url="$pr_url"
+          followup_msg="❓ PR #$number: @$reply_author replied to your review comment"
+        else
+          reply_url="$pr_url"
+          followup_msg="❓ PR #$number: $new_reply_count new follow-up comments on your review"
+        fi
+        log "PR #$number (follow-up): $new_reply_count new reply/replies on unresolved review thread(s); notifying and keeping $findings_file_name"
+        notify "$followup_msg" "$reply_url" "$pr_url"
+        record_notified_replies "$number" "$new_reply_ids"
+      else
+        log "PR #$number (follow-up): $unresolved/$my_threads review thread(s) still unresolved; waiting"
+      fi
+    fi
+  done < <(jq -c '.[]' <<<"$authors_followup")
+fi
+
 # --- Watched-author PRs not yet decided ---
 authors_unknown="$(jq -c --slurpfile S "$tmp_state" --argjson authors "$authors_json" '
   [.[] | . as $pr | (($pr.author.login // "") as $login
     | select(($authors | index($login)) != null))
    | select(($S[0] | has($pr.number | tostring)) | not)]
 ' <<<"$prs")"
-log "watching authors: $AUTHORS"
 log "new PRs by watched authors to check: $(jq 'length' <<<"$authors_unknown")"
 
 while IFS= read -r pr; do

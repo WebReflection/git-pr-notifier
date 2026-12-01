@@ -53,6 +53,8 @@ gh() {
         mock_response recheck
       elif [ "$7" = "headRefOid,title,isDraft,statusCheckRollup,reviews,mergeable,mergeStateStatus,files,state,reviewDecision" ]; then
         mock_response detail
+      elif [ "$7" = "state,reviewDecision" ]; then
+        mock_response stale
       else
         mock_reject gh "$@"
         return 97
@@ -70,10 +72,15 @@ gh() {
       fi
       ;;
     api\ *)
+      local has_owner=0 has_name=0 has_number=0 has_threads_query=0
       for arg in "$@"; do
         case "$arg" in
           --paginate) paginated=1 ;;
           rate_limit|graphql|repos/*) endpoint="$arg" ;;
+          owner=example) has_owner=1 ;;
+          name=project) has_name=1 ;;
+          number=17) has_number=1 ;;
+          query=*reviewThreads*) has_threads_query=1 ;;
         esac
       done
       case "$endpoint" in
@@ -82,7 +89,16 @@ gh() {
           [ "$paginated" = 1 ] || { mock_reject gh "$@"; return 97; }
           mock_response pulls
           ;;
-        # Bot check-runs, issue comments, and GraphQL endpoints must never be called.
+        graphql)
+          if [ "$paginated" = 1 ] && [ "$has_owner" = 1 ] && [ "$has_name" = 1 ] &&
+              [ "$has_number" = 1 ] && [ "$has_threads_query" = 1 ] &&
+              [ -f "$TEST_CASE_DIR/fixtures/before/threads.json" ]; then
+            mock_response threads
+          else
+            mock_reject gh "$@"
+          fi
+          ;;
+        # Bot check-runs, issue comments, and unexpected GraphQL endpoints must never be called.
         *) mock_reject gh "$@" ;;
       esac
       ;;
@@ -739,6 +755,285 @@ else
     fail 'temp AI files leaked after stop.sh'
   fi
 fi
+finish_case
+
+# --- Follow-up on tracked PRs with an active PRN.md findings report ---
+setup_followup_pr() {
+  mkdir -p "$WORKER/state"
+  jq -n '{
+    "17": {
+      author: "alice",
+      decision: "ready",
+      recorded_at: "2026-11-30T10:00:00Z",
+      findings_file: "PR17.md",
+      retries: 0
+    }
+  }' > "$WORKER/state/parsed_prs.json"
+  printf '# PR #17 - findings\n\nISSUES\n- a.txt:1 previous issue\n' > "$WORKER/PR17.md"
+  jq -n '{state: "OPEN", reviewDecision: "REVIEW_REQUIRED"}' > "$CASE_DIR/fixtures/before/stale.json"
+  cp "$CASE_DIR/fixtures/after/recheck.json" "$CASE_DIR/fixtures/before/recheck.json"
+}
+
+set_threads_fixture() {
+  local nodes_json
+  nodes_json="$(jq -n "$1")"
+  jq -n --argjson nodes "$nodes_json" '{
+    data: {
+      viewer: {login: "reviewer"},
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: {hasNextPage: false, endCursor: null},
+            nodes: $nodes
+          }
+        }
+      }
+    }
+  }' > "$CASE_DIR/fixtures/before/threads.json"
+}
+
+start_case followup-resolved-ready-to-approve
+setup_followup_pr
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: true,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+[ ! -e "$WORKER/PR17.md" ] || fail 'expected PR17.md to be removed once comments are resolved'
+assert_calls before threads 1
+assert_calls before diff 0
+assert_json 'resolved PR must clear findings_file and remain ready' '
+  keys == ["17"] and .["17"].decision == "ready" and .["17"].findings_file == null
+  and (.["17"] | has("notified_reply_ids") | not)
+' "$WORKER/state/parsed_prs.json"
+assert_json 'exactly one ready-to-approve notification must fire' '
+  length == 1 and .[0].channel == "terminal-notifier"
+  and any(.[0].args[]; contains("PR #17 comments resolved") and contains("ready to approve"))
+  and (.[0].args | index("https://github.com/example/project/pull/17")) != null
+' "$CASE_DIR/notifications.jsonl" -s
+# Next cycle must skip follow-up completely and not notify again.
+run_worker
+assert_common
+assert_calls before threads 0
+assert_calls before diff 0
+assert_json 'resolved PR must not notify again on subsequent cycle' 'length == 1' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-resolved-waits-for-ci
+setup_followup_pr
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: true,
+    comments: {nodes: [{id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"}]}
+  }
+]'
+edit_fixture before recheck '.statusCheckRollup += [{name: "lint", status: "IN_PROGRESS", conclusion: null}]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain while CI on fix commit is pending'
+assert_calls before threads 1
+assert_calls before diff 0
+assert_json 'must stay silent while CI is pending' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
+# Once CI passes, PR17.md is removed and ready-to-approve notification fires.
+edit_fixture before recheck '.statusCheckRollup = [{__typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS"}]'
+run_worker
+assert_common
+[ ! -e "$WORKER/PR17.md" ] || fail 'PR17.md should be removed once CI passes'
+assert_calls before diff 0
+assert_json 'ready-to-approve notification must fire once CI passes' '
+  length == 1 and any(.[0].args[]; contains("PR #17 comments resolved"))
+' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-question-notifies-and-deduplicates-then-resolves
+setup_followup_pr
+# Cycle 1: unresolved thread with no peer reply yet -> silent.
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: false,
+    comments: {nodes: [{id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"}]}
+  }
+]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain while thread is unresolved'
+assert_calls before diff 0
+assert_json 'no notification before peer replies' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
+# Cycle 2: peer posts a follow-up question -> question-mark notification, PR17.md kept.
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: false,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain after follow-up question'
+assert_calls before diff 0
+assert_json 'question notification must fire with comment url and PR group' '
+  length == 1
+  and any(.[0].args[]; contains("❓ PR #17: @alice replied to your review comment"))
+  and (.[0].args | index("https://github.com/example/project/pull/17#discussion_r2")) != null
+  and (.[0].args | index("https://github.com/example/project/pull/17")) != null
+' "$CASE_DIR/notifications.jsonl" -s
+assert_json 'reply id must be recorded for deduplication' '
+  .["17"].findings_file == "PR17.md" and .["17"].notified_reply_ids == ["C2"]
+' "$WORKER/state/parsed_prs.json"
+# Cycle 3: unchanged thread -> deduplicated, no duplicate notification.
+run_worker
+assert_common
+assert_json 'duplicate question notification must not fire' 'length == 1' "$CASE_DIR/notifications.jsonl" -s
+# Cycle 4: reviewer answers the peer -> silent.
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: false,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"},
+        {id: "C3", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r3"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+assert_json 'viewer reply must not trigger notification' 'length == 1' "$CASE_DIR/notifications.jsonl" -s
+# Cycle 5: peer asks a second follow-up question -> notifies again, PR17.md still kept.
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: false,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"},
+        {id: "C3", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r3"},
+        {id: "C4", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r4"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain while thread is unresolved'
+assert_json 'second peer question must notify again' '
+  length == 2
+  and any(.[1].args[]; contains("❓ PR #17: @alice replied to your review comment"))
+  and (.[1].args | index("https://github.com/example/project/pull/17#discussion_r4")) != null
+' "$CASE_DIR/notifications.jsonl" -s
+# Cycle 6: thread resolved -> PR17.md removed, ready-to-approve notification fires.
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: true,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"},
+        {id: "C3", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r3"},
+        {id: "C4", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r4"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+[ ! -e "$WORKER/PR17.md" ] || fail 'PR17.md should be removed after resolution'
+assert_json 'resolved state must clear findings_file and notified_reply_ids' '
+  .["17"].findings_file == null and (.["17"] | has("notified_reply_ids") | not)
+' "$WORKER/state/parsed_prs.json"
+assert_json 'ready-to-approve notification must fire after resolution' '
+  length == 3 and any(.[2].args[]; contains("✅ PR #17 comments resolved"))
+' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-multiple-new-replies
+setup_followup_pr
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: false,
+    comments: {
+      nodes: [
+        {id: "C1", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r1"},
+        {id: "C2", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r2"}
+      ]
+    }
+  },
+  {
+    id: "T2",
+    isResolved: false,
+    comments: {
+      nodes: [
+        {id: "C3", author: {login: "reviewer"}, url: "https://github.com/example/project/pull/17#discussion_r3"},
+        {id: "C4", author: {login: "alice"}, url: "https://github.com/example/project/pull/17#discussion_r4"}
+      ]
+    }
+  }
+]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain while threads are unresolved'
+assert_json 'multiple replies must send one combined question notification' '
+  length == 1
+  and any(.[0].args[]; contains("❓ PR #17: 2 new follow-up comments on your review"))
+' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-no-viewer-threads-ignored
+setup_followup_pr
+set_threads_fixture '[
+  {
+    id: "T1",
+    isResolved: true,
+    comments: {nodes: [{id: "C1", author: {login: "bob"}, url: "https://github.com/example/project/pull/17#discussion_r1"}]}
+  }
+]'
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must not be removed when viewer has zero review threads'
+assert_json 'zero viewer threads must not trigger ready notification' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-approved-cleans-stale-report
+setup_followup_pr
+jq -n '{state: "OPEN", reviewDecision: "APPROVED"}' > "$CASE_DIR/fixtures/before/stale.json"
+run_worker
+assert_common
+[ ! -e "$WORKER/PR17.md" ] || fail 'stale cleanup must remove PR17.md for approved PR'
+assert_calls before threads 0
+assert_json 'approved PR must clear findings_file in state' '
+  .["17"].findings_file == null
+' "$WORKER/state/parsed_prs.json"
+assert_json 'approved PR must produce no notification' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
+finish_case
+
+start_case followup-graphql-error-fails-closed
+setup_followup_pr
+jq -n '{errors: [{message: "API rate limit exceeded"}]}' > "$CASE_DIR/fixtures/before/threads.json"
+run_worker
+assert_common
+[ -f "$WORKER/PR17.md" ] || fail 'PR17.md must remain on GraphQL error'
+assert_json 'GraphQL error must not notify' 'length == 0' "$CASE_DIR/notifications.jsonl" -s
 finish_case
 
 printf '%s tests, %s failed\n' "$TOTAL" "$FAILED"
