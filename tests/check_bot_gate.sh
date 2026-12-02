@@ -9,6 +9,7 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cp "$ROOT/check_prs.sh" "$TEST_ROOT/check_prs.sh"
+cp "$ROOT/prompt.md" "$TEST_ROOT/prompt.md"
 
 HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 OTHER_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -129,6 +130,7 @@ start_case() {
   WORKER="$CASE_DIR/worker"
   mkdir -p "$WORKER" "$CASE_DIR/fixtures/before" "$CASE_DIR/fixtures/after" "$CASE_DIR/home" "$CASE_DIR/tmp"
   cp "$TEST_ROOT/check_prs.sh" "$WORKER/check_prs.sh"
+  cp "$TEST_ROOT/prompt.md" "$WORKER/prompt.md"
   printf '%s\n' \
     'REPO="example/project"' 'AUTHORS="alice"' 'BOT_CHECK_NAME="Review Bot"' \
     'RETRY_LIMIT=1' 'SOUND="default"' 'AI_PROVIDER="test-provider"' \
@@ -631,7 +633,38 @@ if [ -f "$CASE_DIR/kilo2.prompt" ]; then
   grep -qF 'repos/example/project/pulls/17/comments' "$CASE_DIR/kilo2.prompt" || fail 'missing PR comments endpoint in prompt'
   grep -qF '"event": "COMMENT"' "$CASE_DIR/kilo2.prompt" || fail 'missing COMMENT review event instruction in prompt'
   grep -qF 'gh api -X POST' "$CASE_DIR/kilo2.prompt" || fail 'missing gh api POST instruction in prompt'
+  grep -qF '*.test.*' "$CASE_DIR/kilo2.prompt" || fail 'missing test-file guidance from prompt.md'
+  grep -qF 'test intention' "$CASE_DIR/kilo2.prompt" || fail 'missing milder test intention guidance from prompt.md'
 fi
+finish_case
+
+start_case ai-kilo2-custom-prompt-file
+ALLOW_AI_CONFIG=1
+printf 'Custom prompt body with $(literal) `ticks` and %%s.\n' > "$WORKER/custom-prompt.md"
+printf 'AI_PROMPT_FILE="custom-prompt.md"\n' >> "$WORKER/config.env"
+make_mock_kilo2 "OK"
+run_worker
+assert_ready
+[ -f "$CASE_DIR/kilo2.prompt" ] || fail 'expected captured custom AI prompt'
+if [ -f "$CASE_DIR/kilo2.prompt" ]; then
+  grep -qF 'Custom prompt body with $(literal) `ticks` and %s.' "$CASE_DIR/kilo2.prompt" || fail 'custom prompt body was not loaded literally'
+fi
+finish_case
+
+start_case ai-kilo2-missing-prompt-file
+ALLOW_AI_CONFIG=1
+rm -f "$WORKER/prompt.md"
+make_mock_kilo2 "OK"
+run_worker
+assert_common
+[ ! -e "$CASE_DIR/kilo2.prompt" ] || fail 'missing prompt file must not invoke kilo2 run'
+[ -f "$WORKER/PR17.md" ] || fail 'expected PR17.md for missing prompt failure'
+if [ -f "$WORKER/PR17.md" ]; then
+  grep -qF 'prompt file' "$WORKER/PR17.md" || fail 'expected missing prompt file reason in PR17.md'
+fi
+assert_json 'missing prompt file must record ai-failed after retry limit' '
+  keys == ["17"] and .["17"].decision == "ai-failed" and .["17"].findings_file == "PR17.md"
+' "$WORKER/state/parsed_prs.json"
 finish_case
 
 start_case ai-kilo2-model-missing

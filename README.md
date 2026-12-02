@@ -4,6 +4,7 @@ Currently tested on macOS - **experimental**
 
   * `mv config.env.example config.env` before or after changing variables
   * verify settings for `kilo-ai.json` to be sure are the desirable one
+  * edit `prompt.md` (or set `AI_PROMPT_FILE` in `config.env`) to customize the AI review instructions without touching `check_prs.sh`
   * `./start.sh` to start the crontab work (requires authorization) - `./start.sh` to restart it
   * `./stop.sh` to stop the crontab work if active (requires authorization)
   * `./start.sh clean` to erase `cron_check.log` and transient state: `state/parsed_prs.json` and `state/retries.json` are kept since they make the bootstrap faster, while the whole `state` folder gets removed when neither exists (refused if a check is in flight)
